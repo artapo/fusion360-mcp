@@ -19,6 +19,37 @@ result = snapshot()
 Newest first. To update, close Fusion and run
 `uvx fusion360-mcp@latest install`: it replaces the add-in and the skill.
 
+### 0.2.0 (2026-12-04)
+
+- **Heavy assemblies no longer freeze the bridge.** Every call used to read
+  the whole timeline before running, and in an assembly each entry costs
+  more the bigger the model: a call that did nothing took 0.36-1.8 s on
+  470-550 occurrences. Now it costs 20-30 ms.
+- **Timeouts don't run work twice.** A call that hadn't started when its
+  caller gave up is cancelled; one already running says so ("Do NOT
+  retry"), and its outcome comes with the next reply. `fusion_eval` takes an
+  optional `timeout` (seconds, 1-600, default 60) for long operations.
+- **The server no longer drops.** Bad input, a cut-off reply or an internal
+  error is answered instead of killing the process; when Fusion doesn't
+  answer, the message says whether the main thread is busy or the add-in is
+  gone. UTF-8 code (accented names) survives stdio on Windows. Calls of a
+  second or more report their time, e.g. `[1303 ms]`.
+- **No more OK box when Fusion starts.** With "Run on Startup" the add-in
+  showed a modal box that held Fusion until someone clicked it; the line now
+  goes to the Text Commands panel. A failure to start still pops up.
+- **`undo()` is per session and exact**: it deletes the entries that call
+  created, even with other work on top, and never takes back another Claude
+  Code session's call. A call that rolls the marker back and inserts
+  features is now rolled back or undone precisely.
+- **`snapshot()` describes assemblies**: occurrences grouped by component
+  with instance count, bodies and size, joints, grounded and hidden counts.
+  It used to read `bodies: 0` for an assembly. Bounded: 40 component lines,
+  the newest 200 timeline entries.
+- Skill: deferring sketch compute for bulk entities (about 9x on 100
+  circles), part vs assembly documents in 2707, closing documents safely,
+  `MeasureResults` and interference, user parameters in mm, and a heavy
+  assemblies section.
+
 ### 0.1.3 (2026-11-18)
 
 - **October 2026 Fusion API (2706).** The skill now covers what changed:
@@ -116,7 +147,7 @@ helpers:
 |---|---|
 | `snapshot()` | Model state as compact text. Identical bodies collapse into one line, so a 50-instance pattern costs the same as one body. |
 | `screenshot(w, h, view)` | Renders the viewport and returns the image inline. Expensive (~10k tokens) — prefer `snapshot()` when numbers are what matter. |
-| `undo()` | Reverts the last call that changed the model. One level. A call that raises is rolled back automatically. |
+| `undo()` | Reverts this session's last call that added timeline entries. One level. A call that raises is rolled back automatically. |
 | `api(obj, grep)` | Lists an object's methods, signatures and properties, optionally filtered. Cheaper than guessing a signature and reading the error. |
 
 ## The skill

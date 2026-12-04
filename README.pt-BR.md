@@ -20,6 +20,40 @@ result = snapshot()
 As mais recentes vêm primeiro. Para atualizar, feche o Fusion e rode
 `uvx fusion360-mcp@latest install`, que substitui o add-in e a skill.
 
+### 0.2.0 (04/12/2026)
+
+- **Montagens pesadas não travam mais a ponte.** Toda chamada lia o
+  histórico inteiro antes de rodar, e numa montagem cada entrada custa mais
+  quanto maior o modelo: uma chamada que não fazia nada levava de 0,36 a
+  1,8 s com 470 a 550 ocorrências. Agora leva 20 a 30 ms.
+- **Timeout não executa o trabalho duas vezes.** Uma chamada que ainda não
+  tinha começado quando o cliente desistiu é cancelada; uma que já estava
+  rodando avisa ("Do NOT retry") e o resultado vem na resposta seguinte. O
+  `fusion_eval` aceita um `timeout` opcional (segundos, de 1 a 600, padrão
+  60) para operações longas.
+- **O servidor não cai mais.** Entrada inválida, resposta cortada ou erro
+  interno recebem resposta em vez de derrubar o processo; quando o Fusion
+  não responde, a mensagem diz se a thread principal está ocupada ou se o
+  add-in sumiu. Código em UTF-8 (nomes com acento) passa intacto pelo stdio
+  no Windows. Chamadas de um segundo ou mais informam o tempo, como
+  `[1303 ms]`.
+- **Sem caixa de OK ao abrir o Fusion.** Com "Run on Startup" o add-in
+  mostrava uma caixa modal que segurava o Fusion até alguém clicar; a linha
+  agora vai para o painel Text Commands. Falha ao subir continua aparecendo.
+- **`undo()` por sessão e exato**: apaga as entradas que aquela chamada
+  criou, mesmo com outro trabalho por cima, e nunca desfaz a chamada de
+  outra sessão do Claude Code. Uma chamada que volta o marcador e insere
+  features agora é revertida ou desfeita com precisão.
+- **O `snapshot()` descreve montagens**: ocorrências agrupadas por
+  componente com número de instâncias, corpos e tamanho, juntas e contagem
+  de fixas e ocultas. Antes uma montagem aparecia como `bodies: 0`. Com
+  limite: 40 linhas de componentes e as 200 entradas mais recentes do
+  histórico.
+- Skill: adiar o cálculo do sketch ao criar muitas entidades (cerca de 9x
+  em 100 círculos), documentos de peça e de montagem no 2707, fechar
+  documentos com segurança, `MeasureResults` e interferência, parâmetros
+  de usuário em mm e uma seção sobre montagens pesadas.
+
 ### 0.1.3 (18/11/2026)
 
 - **API do Fusion de outubro de 2026 (2706).** A skill passou a cobrir o que
@@ -121,7 +155,7 @@ auxiliares:
 |---|---|
 | `snapshot()` | Estado do modelo em texto compacto. Corpos idênticos são reduzidos a uma linha só, de modo que um padrão de 50 instâncias custa o mesmo que um corpo. |
 | `screenshot(w, h, view)` | Renderiza o viewport e devolve a imagem na própria resposta. Custa caro (~10k tokens); prefira `snapshot()` quando o que importa são os números. |
-| `undo()` | Desfaz a última chamada que alterou o modelo. Um nível só. Uma chamada que levanta exceção é revertida automaticamente. |
+| `undo()` | Desfaz a última chamada desta sessão que adicionou entradas na timeline. Um nível só. Uma chamada que levanta exceção é revertida automaticamente. |
 | `api(obj, grep)` | Lista os métodos, as assinaturas e as propriedades de um objeto, com filtro opcional. Sai mais barato do que chutar uma assinatura e ler o erro. |
 
 ## A skill

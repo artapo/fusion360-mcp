@@ -65,7 +65,8 @@ while the PR is open, the finding isn't shared knowledge yet.
 Pre-bound globals: `adsk`, `app`, `ui`, `design`, `root`.
 Assign to `result` to return a value — it must be JSON-serializable or it
 comes back as `repr()`. Runs on Fusion's main thread, so the API is fully
-usable. 60s timeout.
+usable. 60s timeout by default; `fusion_eval` takes an optional `timeout`
+argument (seconds, max ~600) for long operations (see "Heavy assemblies").
 
 ```python
 result = [b.name for b in root.bRepBodies]
@@ -125,6 +126,17 @@ To display back to the user, format with `um.formatInternalValue(...)`.
 expressions/parameters; `createByReal(1.0)` is always cm. Prefer
 `createByString` when you want the value to become a parametric expression
 in the model. Examples below abbreviate it as `VI = adsk.core.ValueInput`.
+
+**User parameters hit the same trap.** There is no `createInput`:
+`design.userParameters.add(name, value, units, comment)` takes a `ValueInput`
+and the unit string separately, and `createByReal` is read as cm whatever
+`units` says. Checked on a live Fusion 2707.1.23:
+
+```python
+up = design.userParameters
+up.add('a', VI.createByReal(10), 'mm', '')        # expression '100.00 mm'  (10 cm)
+up.add('b', VI.createByString('10 mm'), 'mm', '') # expression '10 mm'      ok
+```
 
 **Mesh files carry no unit.** `exportManager.createSTLExportOptions` writes
 **mm** by default, and `meshBodies.add(path, unit)` trusts whatever unit you
@@ -418,6 +430,123 @@ and the next parameter change leaves that geometry behind.
 lines that touch the origin in place (`isConstruction = True`) rather than
 deleting them, and check `isFullyConstrained` after any cleanup.
 
+## Bulk sketch creation: defer the compute
+
+Fusion re-solves the sketch after every entity you add, so a loop of
+`addByCenterRadius` calls is slow. `sketch.isComputeDeferred` (a `Sketch`
+property only: `Design` and `Component` have no equivalent) turns that off.
+Restore the **previous** value in `finally`, or an error leaves the sketch
+frozen:
+
+```python
+prev = sk.isComputeDeferred
+sk.isComputeDeferred = True
+try:
+    for i in range(n):
+        sk.sketchCurves.sketchCircles.addByCenterRadius(P(i % 20 * 1.2, i // 20 * 1.2, 0), 0.5)
+finally:
+    sk.isComputeDeferred = prev     # the recompute happens here
+```
+
+Measured on a live Fusion 2707.1.23, circles in a grid, the whole loop
+including the final recompute (shared session, so noisy):
+
+    circles   plain      deferred
+    100       9.0 s      0.96 s
+    300       22.0 s     3.3 s
+
+Plain costs roughly 50-90 ms per circle. Another Fusion MCP project measured
+384 circles at 57 s vs 1.5 s on 2705.1.30. Don't
+defer when editing an existing sketch that features already use (the stub says
+the dependent features can come out wrong): roll the timeline back to just
+after the sketch instead.
+
+## Documents: part vs assembly, tabs, closing
+
+**A part design holds one component.** On 2707, `root.occurrences.addNewComponent`
+in a Part design raises `RuntimeError: 3 : Failed to create component: Part
+design documents can only contain one component` (the text follows the UI
+language). `design.designIntent` tells them apart:
+`DesignIntentTypes` 0 Part, 1 Assembly, 2 Hybrid (preview); read live: 0 on
+the Part, 1 on the Assembly. Part to Assembly is allowed when
+the part has no bodies (with bodies it becomes Hybrid); Assembly to Part fails
+once it has child components. Check it before building components.
+
+**`design` is `None` on Fusion's home/data tab** (`app.activeProduct` is
+`None` with no document open too). Creating a design is
+`app.documents.add(adsk.core.DocumentTypes.FusionDesignDocumentType)`, which
+also makes it the active document. Not run here: it would switch the
+document under other callers. Don't do it unasked.
+
+**The user can switch tabs between calls.** `app.activeDocument` may not be
+the document your previous call built in; that happened during this very
+verification (the active document went from a Part to a new Assembly between
+two calls). Keep the document's name or `app.documents` index and compare
+before editing, or reach the design explicitly:
+
+```python
+d = adsk.fusion.Design.cast(
+    app.documents.item(0).products.itemByProductType('DesignProductType'))
+```
+
+**Closing: reported by others, not tested here** (it can crash the session).
+On 2705.1.30 users of another Fusion MCP project saw `Document.close()` on the **active**
+document crash Fusion, and `close(False)` on a just-created active document
+return without closing while `app.documents.count` kept climbing. Activate
+another document first, and confirm by the count dropping, never by what
+`close()` returned. The stub adds that closing is unsupported inside any
+Command event.
+
+## Measuring and interference
+
+`app.measureManager.measureMinimumDistance(a, b)` returns a `MeasureResults`
+with `value` (cm), `positionOne`, `positionTwo` and, for angles,
+`positionThree`. Another project's code used `pointOnEntityOne`: it does not
+exist (`hasattr` is `False`). Checked on 2707.1.23: body to
+`Point3D(3, 0, 0.5)` gave `value 2.5`, `positionOne (0.5, 0, 0.5)`.
+
+Interference is `Design.createInterferenceInput` then `analyzeInterference`:
+
+```python
+c = adsk.core.ObjectCollection.create(); c.add(b0); c.add(b2)  # bodies or occurrences
+res = design.analyzeInterference(design.createInterferenceInput(c))
+[(r.entityOne.name, r.entityTwo.name, r.interferenceBody.volume) for r in res]
+```
+
+Two cylinders (r 0.5 cm, centres 0.6 cm apart, h 1 cm) gave one result with
+volume 0.2236 cm3, which is the analytic value. Touching bodies give
+`count == 0` (`areCoincidentFacesIncluded` is False by default). One entity
+raises `3 : invalid input collections`. `res.createBodies(True)` raises
+`Keeping interference body is not supported in parametric modeling
+environment`. Entities must be in the context of
+the root component.
+
+## Heavy assemblies
+
+`fusion_eval` freezes Fusion's main thread for the whole call, so on a big
+assembly keep each call small and pass `timeout` (seconds, max ~600) for a
+long one. Measured on 2707.1.23 with 51 occurrences unless noted:
+
+- **Materialise collections once.** Calling `root.allOccurrences` inside the
+  loop rebuilds the list every time: 48 ms vs 1.7 ms for one
+  `list(root.allOccurrences)`. Same for `bRepBodies` and `allComponents`.
+- **`root.allOccurrencesByComponent(comp)`** returns every instance of one
+  component at any depth, instead of filtering `allOccurrences` by name (40 found
+  in one call).
+- **Visibility is not free either:** `isLightBulbOn = False` on 40 occurrences
+  took 1.2 s, and is not a timeline entry. It beats deleting, but toggle
+  only what you need.
+- **`getPhysicalProperties(CalculationAccuracy.X)`** takes Low, Medium, High,
+  VeryHigh. The stub says the `physicalProperties` property and the default
+  both use Low (+/-1%), and that higher accuracy is slower. On a cylinder every
+  level cost under 2 ms with the same volume, so no gap showed on trivial
+  geometry; unverified on heavy parts. Ask for the lowest accuracy that
+  answers the question.
+- **`adsk.doEvents()`** runs inside `fusion_eval` without error (22 ms for one
+  call) and lets the UI repaint. Whether another queued call can re-enter during
+  it was not tested; don't rely on it for correctness.
+- There is no `Design.isComputeDeferred`; only `Sketch` has one (see above).
+
 ## Python: the gotchas
 
 **Out-args become tuples.** `Point3D.getData(out x, out y, out z)` in Python:
@@ -596,20 +725,34 @@ result = tab          # not print(...) inside the loop
 
 ## Before modifying
 
-The bridge has `undo()`: it reverts the last call that touched the model,
-deleting the timeline entries it created. One level only. A call that raises
-is rolled back automatically, so `undo()` is for taking back work that
-succeeded but came out wrong.
+The bridge has `undo()`: it reverts this session's last call that added
+timeline entries, deleting exactly those, even if other work came after it.
+One level only, per Claude Code session. A call that raises is rolled back
+automatically, so `undo()` is for taking back work that succeeded but came
+out wrong.
 
 ```python
-result = undo()   # 'undone: 4 timeline entries removed, back to position 7'
+result = undo()   # 'undone in bracket: 4 timeline entries removed, marker at 7 of 11'
 ```
+
+Two limits. A call that only edits (a parameter value, a rename, a
+redefined feature) adds no timeline entry, so `undo()` after it takes back
+the previous *building* call instead; undo an edit by setting the old value
+back. And features made later on top of the deleted ones (a fillet on that
+extrude) lose their references and fail.
 
 What `undo()` does **not** cover: it only works in parametric designs
 (direct modelling has no timeline), and it only sees what goes through the
 timeline — renaming a body, changing material or toggling visibility have no
 way back. Deleting bodies and components still needs the user's
 confirmation.
+
+**Verify the postcondition of anything destructive.** `deleteMe()` and
+`undo()` return a bool or nothing useful; re-count bodies, occurrences and
+`design.timeline.count` afterwards (the delta line helps). Deleting the last
+occurrence of a component removes the component too: after deleting 40
+occurrences of one, `design.allComponents` no longer listed it, and the
+timeline went 725 -> 687.
 
 To go back more than one step, the rollback is manual and destructive — it
 wipes everything after the mark:
@@ -619,7 +762,7 @@ import sys
 mod = sys.modules[next(n for n, m in sys.modules.items()
                        if getattr(m, '__file__', None) and 'Claude MCP' in str(m.__file__))]
 mod._rollback_to(4)      # keeps the first 4 timeline entries
-mod._checkpoint = None
+mod._checkpoints.clear()   # every session's undo() pointed at what just went
 ```
 
 Moving `markerPosition` alone **does not** undo anything: it suppresses the

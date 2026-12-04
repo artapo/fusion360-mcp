@@ -34,6 +34,7 @@ import adsk.core
 import adsk.fusion  # noqa: F401  (available to eval'd code)
 
 PORT = 8766  # ponytail: 8765 is taken by jlceda-bridge
+MARGIN = 10  # server.py waits timeout + MARGIN for a reply; keep the two equal
 EVENT_ID = 'claude_mcp_exec'
 
 app = adsk.core.Application.get()
@@ -45,6 +46,13 @@ _server = None
 _thread = None
 _custom_event = None
 _pending = queue.Queue()
+# Guards job['state'] (queued -> running -> done | cancelled), which the HTTP
+# thread and the main thread both flip: a timed-out caller cancels a queued
+# job only if the main thread has not claimed it yet.
+_lock = threading.Lock()
+_running = None  # the job on the main thread right now, for the health probe
+_draining = False  # notify() is on the stack (adsk.doEvents() can re-enter it)
+_late = []  # outcomes of calls that finished after their caller gave up
 
 TRACE = os.path.join(os.path.dirname(__file__), 'bridge_trace.log')
 SECRET_FILE = os.path.join(os.path.expanduser('~'), '.claude-fusion-secret')
@@ -79,20 +87,70 @@ class _ExecHandler(adsk.core.CustomEventHandler):
     """Runs on Fusion's main thread. Pops one job, executes it, unblocks HTTP."""
 
     def notify(self, args):
-        try:
-            job = _pending.get_nowait()
-        except queue.Empty:
+        # Drain instead of popping one per event: if Fusion ever coalesces
+        # events while the main thread is busy, a job would otherwise sit
+        # until its caller times out.
+        global _running, _draining  # noqa: PLW0603
+        # adsk.doEvents() inside a call can deliver our own event again. A
+        # nested drain would run other jobs mid-call and clear _running while
+        # the outer one still runs; the outer loop picks them up afterwards.
+        if _draining:
             return
+        _draining = True
         try:
-            # Docs require terminating the active command before an event
-            # handler modifies the model, else Fusion can crash.
-            if ui.activeCommand != 'SelectCommand':
-                ui.commandDefinitions.itemById('SelectCommand').execute()
-            job['result'] = _run_code(job['code'])
-        except Exception:  # noqa: BLE001 - report everything back to the client
-            job['result'] = {'ok': False, 'error': traceback.format_exc()}
+            self._drain()
         finally:
-            job['done'].set()
+            _draining = False
+
+    def _drain(self):
+        global _running, _client  # noqa: PLW0603
+        while True:
+            try:
+                job = _pending.get_nowait()
+            except queue.Empty:
+                return
+            with _lock:
+                # Caller timed out: never run it. The deadline is checked here
+                # too because a long API call on this thread holds the GIL and
+                # can starve the HTTP thread, so its own cancel may come late.
+                if job['state'] == 'queued' and time.monotonic() > job['deadline']:
+                    job['state'] = 'cancelled'
+                if job['state'] != 'queued':
+                    continue
+                job['state'] = 'running'
+                job['t0'] = time.monotonic()
+                _running = job
+                _client = job.get('client', '')
+            try:
+                # Docs require terminating the active command before an event
+                # handler modifies the model, else Fusion can crash.
+                if ui.activeCommand != 'SelectCommand':
+                    ui.commandDefinitions.itemById('SelectCommand').execute()
+                job['result'] = _run_code(job['code'])
+            except Exception:  # noqa: BLE001 - report everything back to the client
+                job['result'] = {'ok': False, 'error': traceback.format_exc()}
+            finally:
+                if job['result'] is None:  # a BaseException escaped the try
+                    job['result'] = {'ok': False, 'error': 'call was interrupted'}
+                job['result']['ms'] = int((time.monotonic() - job['t0']) * 1000)
+                with _lock:
+                    job['state'] = 'done'
+                    _running = None
+                    if job['abandoned']:
+                        try:
+                            _late.append(_late_note(job))
+                        except Exception:  # noqa: BLE001 - never skip done.set()
+                            _trace('late note failed: ' + traceback.format_exc())
+                job['done'].set()
+
+
+def _late_note(job) -> str:
+    """One line on a call that finished after its caller stopped waiting."""
+    res = job['result']
+    body = repr(res.get('result')) if res.get('ok') else res.get('error', '')
+    code = ' '.join(job['code'].split())[:60]
+    return '"%s" %s after %d ms: %s' % (
+        code, 'finished' if res.get('ok') else 'failed', res['ms'], body[:300])
 
 
 def _snapshot() -> str:
@@ -139,7 +197,7 @@ def _snapshot() -> str:
             label, vol, x, y, z, nf, '' if vis else '  [hidden]'))
 
     if not groups:
-        out.append('  (nenhum)')
+        out.append('  (none)')
 
     # Mesh bodies are not in bRepBodies; without this an imported STL is
     # invisible here. ponytail: no grouping, add it if patterns of meshes show up.
@@ -154,16 +212,63 @@ def _snapshot() -> str:
                 round((bb.maxPoint.z - bb.minPoint.z) * 10, 3),
                 m.mesh.triangleCount, '' if m.isVisible else '  [hidden]'))
 
+    # Assemblies keep their bodies inside components, so the root-only lists
+    # above read 0 there. Measured: ~5-15 us per occurrence for these calls and
+    # one bounding box per *unique* component, so the walk is left unbounded
+    # (allOccurrences itself is O(n)); the line cap keeps the text short.
+    occs = r.allOccurrences
+    if occs.count:
+        comps = collections.OrderedDict()
+        grounded = hidden = depth = 0
+        for o in occs:
+            c = o.component
+            comps.setdefault(c.name, [c, 0])[1] += 1
+            grounded += o.isGrounded
+            hidden += not o.isLightBulbOn
+            depth = max(depth, o.fullPathName.count('+') + 1)
+        out.append('components: %d occurrences, %d unique, depth:%d%s%s' % (
+            occs.count, len(comps), depth,
+            ', grounded:%d' % grounded if grounded else '',
+            ', hidden:%d' % hidden if hidden else ''))
+        # ponytail: 40 component lines, most-instanced first (stable sort keeps
+        # first-seen order on ties); the rest is only counted.
+        ranked = sorted(comps.values(), key=lambda v: -v[1])
+        # boundingBox is loose by ~0.02 mm (preciseBoundingBox: 1-4 ms each and
+        # grows with geometry), so round to 0.1 mm; the size is approximate.
+        for c, n in ranked[:40]:
+            bb = c.boundingBox
+            out.append('  %-26s bodies:%d  %gx%gx%g mm' % (
+                c.name if n == 1 else '%s x%d' % (c.name, n), c.bRepBodies.count,
+                round((bb.maxPoint.x - bb.minPoint.x) * 10, 1),
+                round((bb.maxPoint.y - bb.minPoint.y) * 10, 1),
+                round((bb.maxPoint.z - bb.minPoint.z) * 10, 1)))
+        if len(ranked) > 40:
+            out.append('  ... %d more components' % (len(ranked) - 40))
+
+    counts = [(len(r.allJoints), 'joints'), (len(r.allAsBuiltJoints), 'as-built joints'),
+              (len(r.allRigidGroups), 'rigid groups')]
+    if any(n for n, _ in counts):
+        out.append(', '.join('%s: %d' % (k, n) for n, k in counts if n))
+
     # What the timeline holds, by type. These are the entries undo() removes,
     # so seeing them saves a reconnaissance call before rolling anything back.
     if parametric and d.timeline.count:
         kinds = collections.OrderedDict()
-        for i in range(d.timeline.count):
+        # ponytail: timeline.item(i) is the cost (the .entity read after it is
+        # free) and it grows with the model: 0.9 ms/entry at 70 occurrences,
+        # 4.6 ms at 640. So type only the newest 200 entries (the ones undo()
+        # touches); older ones are only counted. A count cap, not a time
+        # budget: the same model must always print the same line, or the
+        # before/after-undo comparison flakes.
+        total = d.timeline.count
+        seen = min(total, 200)
+        for i in range(total - seen, total):
             ent = d.timeline.item(i).entity
             name = type(ent).__name__ if ent else 'unknown'
             kinds[name] = kinds.get(name, 0) + 1
-        out.append('timeline: ' + ', '.join(
-            '%dx%s' % (n, k) if n > 1 else k for k, n in kinds.items()))
+        out.append('timeline: %s%s' % (
+            'newest %d of %d: ' % (seen, total) if seen < total else '',
+            ', '.join('%dx%s' % (n, k) if n > 1 else k for k, n in kinds.items())))
     return chr(10).join(out)
 
 
@@ -276,9 +381,16 @@ def _signature_hint(exc: BaseException, scope: dict) -> str:
     return ''
 
 
-# Timeline position captured before the last call that changed anything.
-# None means there is nothing to undo (read-only call, or already undone).
-_checkpoint = None
+# What the last state-changing call of each client created, for undo().
+# Keyed by the MCP server process (one per Claude Code session), so one
+# session's undo() never takes back another's work. No entry: nothing to undo.
+_checkpoints = {}
+_client = ''  # client of the job running on the main thread right now
+
+# How many of the newest timeline entries a call's checkpoint lists. Reading
+# an entry costs 0.4-1.5 ms on a heavy assembly and this runs before every
+# call, so the whole history is out of the question.
+TAIL = 10  # ~2 ms per entry at 400 occurrences: 24 cost 48 ms per call
 
 
 def _timeline():
@@ -310,8 +422,9 @@ def _delete_entry(entry) -> bool:
 def _rollback_to(mark: int) -> int:
     """Delete every timeline entry after `mark`. Returns how many went.
 
-    Moving the marker alone only suppresses features -- they stay in the
-    timeline and come back if anything rolls forward. Deleting is what
+    Not used by the bridge itself: the skill calls it for a multi-step manual
+    rollback. Moving the marker alone only suppresses features -- they stay
+    in the timeline and come back if anything rolls forward. Deleting is what
     actually undoes the work.
     """
     tl = _timeline()
@@ -326,70 +439,146 @@ def _rollback_to(mark: int) -> int:
 
 
 def _mark(design) -> dict:
-    """What a parametric design's timeline holds before a call: the design
-    itself, its entries and where the marker is.
+    """What a parametric design's timeline holds before a call: the newest
+    entries (from the marker on, and at least the last TAIL), plus the entry
+    just before them as an edge.
 
     A count alone is not enough to undo a call. When the marker sits
     mid-history, Fusion inserts new features at the marker, not at the end,
     so "everything after the old count" would be the tail of the existing
-    history -- deleting it removed features the call never touched.
+    history -- deleting it removed features the call never touched. Listing
+    the entries lets new ones be told apart wherever they landed.
+
+    Only the window is listed: reading every entry cost 1.7 s per call on a
+    1128-entry assembly. New entries land at the marker, which is inside the
+    window; a call that moves the marker further back changes the edge, and
+    the rollback then refuses instead of guessing.
 
     The design is kept so the rollback works on the document the call
-    changed, not on whichever one is active by then: against another
-    document's timeline no entity matches, and every entry was deleted.
+    changed, not on whichever one is active by then.
     """
     tl = design.timeline
-    return {'design': design, 'count': tl.count, 'marker': tl.markerPosition,
-            'entities': [tl.item(i).entity for i in range(tl.count)]}
+    n, marker = tl.count, tl.markerPosition
+    # ponytail: with the marker rolled back far, the window is everything
+    # after it and each call pays the full per-entry cost again (~1.7 s at
+    # 1128 entries); put the marker back at the end for speed.
+    start = max(0, min(n - TAIL, marker))
+    edge = None
+    # A group row, or a feature with no public API, has entity None, and
+    # None == None would match any other such row: the edge must be real.
+    while start:
+        edge = tl.item(start - 1).entity
+        if edge is not None:
+            break
+        start -= 1
+    return {'design': design, 'count': n, 'marker': marker, 'start': start,
+            'edge': edge, 'window': [tl.item(i).entity for i in range(start, n)]}
+
+
+def _new_entries(mark):
+    """(index, entity) of each entry the call added, newest first, and
+    whether that accounts for every entry it added.
+
+    Entities are compared with ==, never by entityToken (not guaranteed
+    stable) or by name (the call may have renamed things).
+    """
+    tl = mark['design'].timeline
+    start, window = mark['start'], mark['window']
+    if start and not tl.item(start - 1).entity == mark['edge']:
+        return [], False  # history before the window changed: can't tell
+    new = []
+    for i in range(tl.count - 1, start - 1, -1):
+        ent = tl.item(i).entity
+        # ponytail: entity-less rows the call added (a group) can't be told
+        # apart; they make the result incomplete and the caller is warned.
+        if ent is not None and not any(ent == w for w in window):
+            new.append((i, ent))
+    # More "new" entries than the call added means an old one failed to
+    # match (or the call deleted old work): deleting them could hit history
+    # the call never made, so trust none of them.
+    added = tl.count - mark['count']
+    if len(new) > added:
+        return [], False
+    return new, len(new) == added
+
+
+def _restore_marker(tl, mark) -> None:
+    """Put the marker back: at the end if it was there (wherever the end is
+    now), else where it was."""
+    at_end = mark['marker'] == mark['count']
+    tl.markerPosition = tl.count if at_end else min(mark['marker'], tl.count)
 
 
 def _rollback_new(mark: dict) -> int:
     """Delete the timeline entries that were not there at `mark`, wherever
-    they were inserted, and put the marker back where it was. Returns how
-    many went.
+    they were inserted, and put the marker back. Returns how many went.
 
     Works on the marked design's timeline even when another document is
-    active (Fusion allows deleting there). Entities are compared with ==,
-    never by entityToken (not guaranteed stable) or by name (the call may
-    have renamed things).
+    active (Fusion allows deleting there).
     """
     if not _alive(mark['design']):
         return 0
     tl = mark['design'].timeline
-    before = mark['entities']
-    # Never delete more than the call added: if == ever stops matching an
-    # old entity, the damage stays bounded instead of emptying the timeline.
-    # ponytail: count-based cap -- a call that added 2 entries and deleted 1
-    # old one leaves a new entry behind; the caller gets the rollback warning.
-    budget = tl.count - mark['count']
-    removed = 0
-    for i in range(tl.count - 1, -1, -1):
-        if removed >= budget:
-            break
-        entry = tl.item(i)
-        ent = entry.entity
-        if ent is None or any(ent == b for b in before):
-            continue
-        if _delete_entry(entry):
-            removed += 1
-    tl.markerPosition = min(mark['marker'], tl.count)
+    new, complete = _new_entries(mark)
+    # Newest first: deleting index i never shifts a lower one still to go.
+    removed = sum(1 for i, _ in new if _delete_entry(tl.item(i)))
+    _restore_marker(tl, mark)
+    if not complete:
+        raise RuntimeError(
+            '%d entr%s removed, but the call also edited history before the '
+            'last %d entries (or added an entry with no entity), so the rest '
+            'could not be told apart and was left in place'
+            % (removed, 'y' if removed == 1 else 'ies', len(mark['window'])))
     return removed
 
 
+def _added(mark: dict) -> dict:
+    """Checkpoint for undo(): the entities this call created, not the state
+    before it. Deleting exactly those leaves alone whatever another client,
+    or the user in the UI, did after the call."""
+    new, complete = _new_entries(mark)
+    tl = mark['design'].timeline
+    return {'design': mark['design'], 'entities': [e for _, e in new],
+            'complete': complete, 'marker': mark['marker'], 'count': mark['count'],
+            'after': (tl.markerPosition, tl.count)}
+
+
 def _undo() -> str:
-    """Undo the last state-changing fusion_eval call. The Ctrl+Z of the bridge."""
-    global _checkpoint  # noqa: PLW0603
-    if _checkpoint is None:
+    """Undo this client's last state-changing fusion_eval call."""
+    cp = _checkpoints.pop(_client, None)  # ponytail: one level per client
+    if cp is None:
         return 'nothing to undo (last call changed nothing, or already undone)'
-    target = _checkpoint
-    _checkpoint = None  # ponytail: single level, matching one saved checkpoint
-    if not _alive(target['design']):
+    if not _alive(cp['design']):
         return 'nothing to undo: the document that call changed was closed'
-    removed = _rollback_new(target)
-    tl = target['design'].timeline
-    return 'undone in %s: %d timeline entr%s removed, marker at %d of %d' % (
-        target['design'].parentDocument.name, removed,
-        'y' if removed == 1 else 'ies', tl.markerPosition, tl.count)
+    tl = cp['design'].timeline
+    untouched = (tl.markerPosition, tl.count) == cp['after']
+    removed, failed = 0, 0
+    for ent in cp['entities']:  # newest first
+        if not _alive(ent):
+            continue  # already deleted, by the user or a later call
+        try:
+            to = getattr(ent, 'timelineObject', None)
+            if _delete_entry(to) if to is not None else bool(ent.deleteMe()):
+                removed += 1
+            else:
+                failed += 1
+        except Exception:  # noqa: BLE001 - keep going, report the count
+            _trace('undo delete failed: ' + traceback.format_exc())
+            failed += 1
+    # Nothing happened since that call: put the marker back where it was
+    # before it. Otherwise leave it: Fusion already shifts it down when an
+    # entry before it goes, and resetting it would roll back (suppress) work
+    # done after the call, or undo the user's own marker move.
+    if untouched:
+        _restore_marker(tl, cp)
+    note = '' if cp['complete'] else (
+        ' (that call also added entries that could not be identified; '
+        'they are still in the timeline)')
+    if failed:
+        note += ' (%d could not be deleted)' % failed
+    return 'undone in %s: %d timeline entr%s removed, marker at %d of %d%s' % (
+        cp['design'].parentDocument.name, removed,
+        'y' if removed == 1 else 'ies', tl.markerPosition, tl.count, note)
 
 
 def _alive(obj) -> bool:
@@ -420,8 +609,6 @@ def _delta(mark, tl, bodies_before, root) -> str:
 
 def _run_code(code: str) -> dict:
     """Exec user code with Fusion globals; return whatever it puts in `result`."""
-    global _checkpoint  # noqa: PLW0603
-
     scope = {
         'adsk': adsk,
         'app': app,
@@ -465,7 +652,8 @@ def _run_code(code: str) -> dict:
             # something the caller must know before trying again.
             if _alive(design0) and tl.count > mark['count'] and not rollback_err:
                 rollback_err = 'no entry could be deleted'
-        _checkpoint = None
+        # The previous call's checkpoint stays: this one was rolled back, so
+        # that call is still the last change and still exactly undoable.
         err = traceback.format_exc()
         if isinstance(exc, (TypeError, AttributeError)):
             err += _signature_hint(exc, scope)
@@ -489,7 +677,15 @@ def _run_code(code: str) -> dict:
     # Only remember a checkpoint when the call actually built something;
     # undo() after a read-only call would otherwise clobber earlier work.
     if mark is not None and tl.count > mark['count']:
-        _checkpoint = mark
+        # The call already succeeded: a failure here must not report it as
+        # failed (the caller would retry and build it twice).
+        try:
+            _checkpoints[_client] = _added(mark)
+        except Exception:  # noqa: BLE001
+            _trace('checkpoint failed: ' + traceback.format_exc())
+            _checkpoints.pop(_client, None)  # never undo an older call instead
+        for k in [k for k, v in _checkpoints.items() if not _alive(v['design'])]:
+            del _checkpoints[k]  # closed documents: nothing left to undo there
 
     value = scope.get('result')
     try:
@@ -515,26 +711,91 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             _trace('do_POST crashed: ' + traceback.format_exc())
             raise
 
-    def _post(self):
+    def _authed(self):
         # compare_digest: constant-time, so a wrong token leaks no timing info.
         got = self.headers.get('Authorization', '')
-        if not secrets.compare_digest(got, 'Bearer ' + _secret):
-            self._reply(401, {'ok': False, 'error': 'Unauthorized'})
+        if secrets.compare_digest(got, 'Bearer ' + _secret):
+            return True
+        self._reply(401, {'ok': False, 'error': 'Unauthorized'})
+        return False
+
+    def do_GET(self):  # noqa: N802 - stdlib naming
+        """Health probe, answered here on the HTTP thread: it must work while
+        the main thread is stuck, which is exactly when the caller asks."""
+        if not self._authed():
             return
+        job = _running
+        self._reply(200, {
+            'ok': True, 'busy': job is not None,
+            'running_s': round(time.monotonic() - job['t0'], 1) if job else None,
+            'queued': _pending.qsize(), 'late': len(_late)})
 
-        length = int(self.headers.get('Content-Length', 0))
-        code = json.loads(self.rfile.read(length) or b'{}').get('code', '')
+    def _post(self):
+        if not self._authed():
+            return
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+            body = json.loads(self.rfile.read(length) or b'{}')
+            code = body.get('code', '')
+            timeout = float(body.get('timeout', 60))
+            if not isinstance(code, str):
+                raise TypeError('code must be a string')
+            client = str(body.get('client', ''))  # older servers send none
+        except (ValueError, TypeError, AttributeError):
+            self._reply(400, {'ok': False, 'error': 'Bad request body'})
+            return
+        timeout = max(1.0, min(600.0, timeout))  # same clamp as the server
 
-        job = {'code': code, 'result': None, 'done': threading.Event()}
+        job = {'code': code, 'client': client, 'result': None, 'done': threading.Event(),
+               'state': 'queued', 'abandoned': False,
+               'deadline': time.monotonic() + timeout}
         _pending.put(job)
         # fireCustomEvent requires the additionalInfo payload; the 1-arg
         # form raises and kills the handler thread.
         app.fireCustomEvent(EVENT_ID, '{}')  # wake the main thread
 
-        if not job['done'].wait(timeout=60):
-            job['result'] = {'ok': False, 'error': 'timed out after 60s'}
-
-        self._reply(200, job['result'])
+        job['done'].wait(timeout=timeout)
+        # A long Fusion API call holds the GIL, so this thread can wake far
+        # past its deadline, usually just as that call returns. Give the main
+        # thread a moment to finish instead of answering "still running".
+        if not job['done'].is_set() and time.monotonic() > job['deadline'] + 0.5:
+            job['done'].wait(timeout=1)
+        # Decide and build the reply under the lock, and never write
+        # job['result'] from this thread: the main thread may finish the job
+        # in any gap. Draining _late in the same section also keeps this
+        # job's own late note out of the reply that says it is still running.
+        with _lock:
+            state = job['state']
+            # 'cancelled' already: the main thread saw the deadline pass first.
+            if state in ('queued', 'cancelled'):
+                job['state'] = 'cancelled'  # notify() skips it
+                run = _running
+                busy = ('busy with another call for %.0fs' % (time.monotonic() - run['t0'])
+                        if run else 'busy with something other than a call (a '
+                        'long compute or a modal dialog open in Fusion)')
+                result = {'ok': False, 'error': (
+                    "timed out after %gs: Fusion's main thread is %s. This "
+                    'call never started and was cancelled, so retrying is '
+                    'safe once Fusion is responsive.' % (timeout, busy))}
+            elif state == 'running':
+                job['abandoned'] = True  # its outcome goes into _late
+                result = {'ok': False, 'error': (
+                    "still running after %gs on Fusion's main thread and "
+                    'cannot be interrupted. Do NOT retry it: that would run '
+                    'it twice. Its outcome comes with the next reply.'
+                    % timeout)}
+            else:  # done, possibly in the gap after wait() gave up
+                result = dict(job['result'])
+            # Starved past the server's own wait, the caller has hung up and
+            # this reply goes nowhere: keep the outcome for the next one, and
+            # leave the queued notes for a reply someone reads.
+            if time.monotonic() > job['deadline'] + MARGIN - 1:
+                if state == 'done':
+                    _late.append(_late_note(job))
+            elif _late:
+                result['late'] = ' | '.join(_late)
+                del _late[:]
+        self._reply(200, result)
 
     def _reply(self, status, payload):
         body = json.dumps(payload).encode()
@@ -579,8 +840,12 @@ def run(_context):
         # Add-in: no autoTerminate needed, Fusion keeps the module alive
         # until stop(). A script's run() returns and tears down the
         # context, which is why the custom event was never serviced.
+        # No messageBox on success: it is modal, so with "Run on Startup" it
+        # held Fusion's main thread at every launch until someone clicked OK,
+        # and no call could run meanwhile. The Text Commands panel gets the
+        # line instead; a failure below still pops up, since then nothing works.
         _trace('bridge listening on 127.0.0.1:' + str(PORT))
-        ui.messageBox('Claude MCP bridge listening on 127.0.0.1:' + str(PORT))
+        app.log('Claude MCP bridge listening on 127.0.0.1:' + str(PORT))
     except Exception:  # noqa: BLE001
         # app.log() is main-thread-only and silently drops; trace to file
         # and surface the failure instead of dying quietly.
