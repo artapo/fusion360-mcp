@@ -37,6 +37,13 @@ As mais recentes vêm primeiro. Para atualizar, feche o Fusion e rode
   add-in sumiu. Código em UTF-8 (nomes com acento) passa intacto pelo stdio
   no Windows. Chamadas de um segundo ou mais informam o tempo, como
   `[1303 ms]`.
+- **Sem caixa de OK ao abrir o Fusion.** Com "Run on Startup" o add-in
+  mostrava uma caixa modal que segurava o Fusion até alguém clicar; a linha
+  agora vai para o painel Text Commands. Falha ao subir continua aparecendo.
+- **`undo()` por sessão e exato**: apaga as entradas que aquela chamada
+  criou, mesmo com outro trabalho por cima, e nunca desfaz a chamada de
+  outra sessão do Claude Code. Uma chamada que volta o marcador e insere
+  features agora é revertida ou desfeita com precisão.
 - **O `snapshot()` descreve montagens**: ocorrências agrupadas por
   componente com número de instâncias, corpos e tamanho, juntas e contagem
   de fixas e ocultas. Antes uma montagem aparecia como `bodies: 0`. Com
@@ -148,7 +155,7 @@ auxiliares:
 |---|---|
 | `snapshot()` | Estado do modelo em texto compacto. Corpos idênticos são reduzidos a uma linha só, de modo que um padrão de 50 instâncias custa o mesmo que um corpo. |
 | `screenshot(w, h, view)` | Renderiza o viewport e devolve a imagem na própria resposta. Custa caro (~10k tokens); prefira `snapshot()` quando o que importa são os números. |
-| `undo()` | Desfaz a última chamada que alterou o modelo. Um nível só, por sessão. Uma chamada que levanta exceção é revertida automaticamente. |
+| `undo()` | Desfaz a última chamada desta sessão que adicionou entradas na timeline. Um nível só. Uma chamada que levanta exceção é revertida automaticamente. |
 | `api(obj, grep)` | Lista os métodos, as assinaturas e as propriedades de um objeto, com filtro opcional. Sai mais barato do que chutar uma assinatura e ler o erro. |
 
 ## A skill

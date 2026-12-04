@@ -90,6 +90,9 @@ if live:
     assert state != before, 'build did nothing'
     # snapshot() names what the timeline holds, not just how much.
     assert 'ExtrudeFeature' in state, state
+    # A failed call in between is rolled back and must not cost the undo of
+    # the build before it.
+    assert 'Rolled back' in call(build % 'TEST_CRASH2' + "raise RuntimeError('boom')")['text']
     assert 'undone' in call('result = undo()')['text']
     assert call('result = snapshot()')['text'] == before, 'undo did not restore state'
     assert 'nothing to undo' in call('result = undo()')['text'], 'undo went too far'
@@ -287,16 +290,19 @@ class _Row:
     def __init__(s, tl, ent):
         s.tl, s.entity = tl, ent
         if ent is not None: ent.timelineObject = s
-    def deleteObject(s):
+    def deleteObject(s):  # like Fusion: an entry going before the marker shifts it
+        if s.tl.rows.index(s) < s.tl.markerPosition: s.tl.markerPosition -= 1
         s.tl.rows.remove(s)
         if s.entity is not None: s.entity.isValid = False
 class _TL:
     def __init__(s, ents): s.rows = [_Row(s, e) for e in ents]; s.markerPosition = len(ents)
     count = property(lambda s: len(s.rows))
     def item(s, i): return s.rows[i]
-    def add(s, at=None):
-        e = _Ent('new%d' % len(s.rows))
-        s.rows.insert(len(s.rows) if at is None else at, _Row(s, e)); return e
+    def add(s, at=None):  # like Fusion: new entries land at the marker
+        e = _Ent('new%d' % len(s.rows)); pos = s.markerPosition if at is None else at
+        s.rows.insert(pos, _Row(s, e))
+        if pos <= s.markerPosition: s.markerPosition += 1
+        return e
     def ents(s): return [r.entity for r in s.rows]
 def _design(ents):
     return types.SimpleNamespace(timeline=_TL(ents), isValid=True,
@@ -336,6 +342,33 @@ assert d.timeline.ents() == old + [b1], d.timeline.ents()
 assert 'nothing to undo' in addin._undo()
 addin._client = 'B'
 assert '1 timeline entry removed' in addin._undo() and d.timeline.ents() == old
+# An old entry that stops matching (== false negative) makes more "new"
+# entries than the call added: trust none, delete nothing.
+d, old = _fresh(); m = addin._mark(d)
+d.timeline.rows[35].entity = _Ent('alias'); d.timeline.add()
+try:
+    addin._rollback_new(m); raise AssertionError('mismatch not refused')
+except RuntimeError:
+    pass
+assert d.timeline.count == 41
+# The user rolled the marker back; A inserts there, then B inserts after it.
+# A's undo must not leave B's work suppressed behind the marker.
+d, old = _fresh(); d.timeline.markerPosition = 30
+addin._client = 'A'; m = addin._mark(d); d.timeline.add(); addin._checkpoints['A'] = addin._added(m)
+addin._client = 'B'; m = addin._mark(d); b1 = d.timeline.add(); addin._checkpoints['B'] = addin._added(m)
+addin._client = 'A'; addin._undo()
+assert d.timeline.rows.index(d.timeline.rows[30]) < d.timeline.markerPosition
+assert d.timeline.rows[30].entity is b1 and d.timeline.markerPosition == 31
+# Nothing happened since the call, which moved the marker back to insert:
+# undo() puts the marker back at the end, where the call found it.
+d, old = _fresh(); addin._client = 'A'; m = addin._mark(d)
+d.timeline.markerPosition = 35; d.timeline.add(); addin._checkpoints['A'] = addin._added(m)
+assert '1 timeline entry removed' in addin._undo()
+assert d.timeline.ents() == old and d.timeline.markerPosition == 40
+# The user already deleted what the call made: undo() skips it quietly.
+d, old = _fresh(); m = addin._mark(d); d.timeline.add(); addin._checkpoints['A'] = addin._added(m)
+d.timeline.rows[-1].deleteObject()
+assert '0 timeline entries removed' in addin._undo() and d.timeline.ents() == old
 
 # snapshot(): the assembly section, against fake objects (no Fusion needed).
 # Caps the component list at 40 lines however many components there are.

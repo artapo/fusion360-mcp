@@ -34,6 +34,13 @@ Newest first. To update, close Fusion and run
   answer, the message says whether the main thread is busy or the add-in is
   gone. UTF-8 code (accented names) survives stdio on Windows. Calls of a
   second or more report their time, e.g. `[1303 ms]`.
+- **No more OK box when Fusion starts.** With "Run on Startup" the add-in
+  showed a modal box that held Fusion until someone clicked it; the line now
+  goes to the Text Commands panel. A failure to start still pops up.
+- **`undo()` is per session and exact**: it deletes the entries that call
+  created, even with other work on top, and never takes back another Claude
+  Code session's call. A call that rolls the marker back and inserts
+  features is now rolled back or undone precisely.
 - **`snapshot()` describes assemblies**: occurrences grouped by component
   with instance count, bodies and size, joints, grounded and hidden counts.
   It used to read `bodies: 0` for an assembly. Bounded: 40 component lines,
@@ -140,7 +147,7 @@ helpers:
 |---|---|
 | `snapshot()` | Model state as compact text. Identical bodies collapse into one line, so a 50-instance pattern costs the same as one body. |
 | `screenshot(w, h, view)` | Renders the viewport and returns the image inline. Expensive (~10k tokens) — prefer `snapshot()` when numbers are what matter. |
-| `undo()` | Reverts the last call that changed the model. One level, per session. A call that raises is rolled back automatically. |
+| `undo()` | Reverts this session's last call that added timeline entries. One level. A call that raises is rolled back automatically. |
 | `api(obj, grep)` | Lists an object's methods, signatures and properties, optionally filtered. Cheaper than guessing a signature and reading the error. |
 
 ## The skill

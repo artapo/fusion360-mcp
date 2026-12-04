@@ -57,9 +57,10 @@ TOOL = {
         "instead of guessing a method name, and after any AttributeError; it "
         "is far cheaper than a failed call. Example: result = api(root.features"
         ".revolveFeatures) -> createInput(profile, axis, operation)\n"
-        "- undo() -> reverts the last call that changed the model, deleting the "
-        "timeline entries it added. One level deep, per session: other sessions' "
-        "work is never touched. A call that raises is rolled "
+        "- undo() -> reverts this session's last call that added timeline "
+        "entries, deleting exactly those. One level deep. Edits that add no "
+        "entry (a parameter value, a rename) are not covered, and later work "
+        "built on the deleted entries can break. A call that raises is rolled "
         "back automatically, so undo() is for taking back work that succeeded.\n"
         "  Assign any of them to `result`: result = snapshot()"
     ),
@@ -101,8 +102,9 @@ def _health_note(exc) -> str:
             return (
                 'Fusion 360 is not answering: its main thread is inside one '
                 'long API call (a compute or export) that also blocks the '
-                "add-in. Don't retry. If it is this call, its outcome comes "
-                'with the next reply once Fusion is free.')
+                "add-in. Don't retry. If this call started, its outcome comes "
+                'with the next reply once Fusion is free; no such note means '
+                'it never ran.')
         return (
             f'Cannot reach Fusion 360 ({exc}). Is Fusion open with the '
             '"Claude MCP" add-in running? (Utilities > ADD-INS > Add-Ins)')

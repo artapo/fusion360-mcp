@@ -725,15 +725,21 @@ result = tab          # not print(...) inside the loop
 
 ## Before modifying
 
-The bridge has `undo()`: it reverts the last call that touched the model,
-deleting exactly the timeline entries it created, even if other work came
-after it. One level only, per Claude Code session. A call that raises
-is rolled back automatically, so `undo()` is for taking back work that
-succeeded but came out wrong.
+The bridge has `undo()`: it reverts this session's last call that added
+timeline entries, deleting exactly those, even if other work came after it.
+One level only, per Claude Code session. A call that raises is rolled back
+automatically, so `undo()` is for taking back work that succeeded but came
+out wrong.
 
 ```python
-result = undo()   # 'undone: 4 timeline entries removed, back to position 7'
+result = undo()   # 'undone in bracket: 4 timeline entries removed, marker at 7 of 11'
 ```
+
+Two limits. A call that only edits (a parameter value, a rename, a
+redefined feature) adds no timeline entry, so `undo()` after it takes back
+the previous *building* call instead; undo an edit by setting the old value
+back. And features made later on top of the deleted ones (a fillet on that
+extrude) lose their references and fail.
 
 What `undo()` does **not** cover: it only works in parametric designs
 (direct modelling has no timeline), and it only sees what goes through the

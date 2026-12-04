@@ -459,6 +459,9 @@ def _mark(design) -> dict:
     """
     tl = design.timeline
     n, marker = tl.count, tl.markerPosition
+    # ponytail: with the marker rolled back far, the window is everything
+    # after it and each call pays the full per-entry cost again (~1.7 s at
+    # 1128 entries); put the marker back at the end for speed.
     start = max(0, min(n - TAIL, marker))
     edge = None
     # A group row, or a feature with no public API, has entity None, and
@@ -490,7 +493,13 @@ def _new_entries(mark):
         # apart; they make the result incomplete and the caller is warned.
         if ent is not None and not any(ent == w for w in window):
             new.append((i, ent))
-    return new, len(new) >= tl.count - mark['count']
+    # More "new" entries than the call added means an old one failed to
+    # match (or the call deleted old work): deleting them could hit history
+    # the call never made, so trust none of them.
+    added = tl.count - mark['count']
+    if len(new) > added:
+        return [], False
+    return new, len(new) == added
 
 
 def _restore_marker(tl, mark) -> None:
@@ -528,8 +537,10 @@ def _added(mark: dict) -> dict:
     before it. Deleting exactly those leaves alone whatever another client,
     or the user in the UI, did after the call."""
     new, complete = _new_entries(mark)
+    tl = mark['design'].timeline
     return {'design': mark['design'], 'entities': [e for _, e in new],
-            'complete': complete, 'marker': mark['marker'], 'count': mark['count']}
+            'complete': complete, 'marker': mark['marker'], 'count': mark['count'],
+            'after': (tl.markerPosition, tl.count)}
 
 
 def _undo() -> str:
@@ -539,18 +550,32 @@ def _undo() -> str:
         return 'nothing to undo (last call changed nothing, or already undone)'
     if not _alive(cp['design']):
         return 'nothing to undo: the document that call changed was closed'
-    removed = 0
+    tl = cp['design'].timeline
+    untouched = (tl.markerPosition, tl.count) == cp['after']
+    removed, failed = 0, 0
     for ent in cp['entities']:  # newest first
         if not _alive(ent):
             continue  # already deleted, by the user or a later call
-        to = getattr(ent, 'timelineObject', None)
-        if _delete_entry(to) if to is not None else bool(ent.deleteMe()):
-            removed += 1
-    tl = cp['design'].timeline
-    _restore_marker(tl, cp)
+        try:
+            to = getattr(ent, 'timelineObject', None)
+            if _delete_entry(to) if to is not None else bool(ent.deleteMe()):
+                removed += 1
+            else:
+                failed += 1
+        except Exception:  # noqa: BLE001 - keep going, report the count
+            _trace('undo delete failed: ' + traceback.format_exc())
+            failed += 1
+    # Nothing happened since that call: put the marker back where it was
+    # before it. Otherwise leave it: Fusion already shifts it down when an
+    # entry before it goes, and resetting it would roll back (suppress) work
+    # done after the call, or undo the user's own marker move.
+    if untouched:
+        _restore_marker(tl, cp)
     note = '' if cp['complete'] else (
         ' (that call also added entries that could not be identified; '
         'they are still in the timeline)')
+    if failed:
+        note += ' (%d could not be deleted)' % failed
     return 'undone in %s: %d timeline entr%s removed, marker at %d of %d%s' % (
         cp['design'].parentDocument.name, removed,
         'y' if removed == 1 else 'ies', tl.markerPosition, tl.count, note)
@@ -627,7 +652,8 @@ def _run_code(code: str) -> dict:
             # something the caller must know before trying again.
             if _alive(design0) and tl.count > mark['count'] and not rollback_err:
                 rollback_err = 'no entry could be deleted'
-        _checkpoints.pop(_client, None)
+        # The previous call's checkpoint stays: this one was rolled back, so
+        # that call is still the last change and still exactly undoable.
         err = traceback.format_exc()
         if isinstance(exc, (TypeError, AttributeError)):
             err += _signature_hint(exc, scope)
@@ -651,7 +677,15 @@ def _run_code(code: str) -> dict:
     # Only remember a checkpoint when the call actually built something;
     # undo() after a read-only call would otherwise clobber earlier work.
     if mark is not None and tl.count > mark['count']:
-        _checkpoints[_client] = _added(mark)
+        # The call already succeeded: a failure here must not report it as
+        # failed (the caller would retry and build it twice).
+        try:
+            _checkpoints[_client] = _added(mark)
+        except Exception:  # noqa: BLE001
+            _trace('checkpoint failed: ' + traceback.format_exc())
+            _checkpoints.pop(_client, None)  # never undo an older call instead
+        for k in [k for k, v in _checkpoints.items() if not _alive(v['design'])]:
+            del _checkpoints[k]  # closed documents: nothing left to undo there
 
     value = scope.get('result')
     try:
