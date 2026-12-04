@@ -19,7 +19,7 @@ result = snapshot()
 Newest first. To update, close Fusion and run
 `uvx fusion360-mcp@latest install`: it replaces the add-in and the skill.
 
-### Unreleased
+### 0.2.0 (2026-12-04)
 
 - **Heavy assemblies no longer freeze the bridge.** Every call used to read
   the whole timeline before running, and in an assembly each entry costs

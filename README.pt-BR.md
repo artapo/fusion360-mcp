@@ -20,7 +20,7 @@ result = snapshot()
 As mais recentes vêm primeiro. Para atualizar, feche o Fusion e rode
 `uvx fusion360-mcp@latest install`, que substitui o add-in e a skill.
 
-### Ainda não lançado
+### 0.2.0 (04/12/2026)
 
 - **Montagens pesadas não travam mais a ponte.** Toda chamada lia o
   histórico inteiro antes de rodar, e numa montagem cada entrada custa mais
