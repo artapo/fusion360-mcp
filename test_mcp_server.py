@@ -1,5 +1,5 @@
 """Minimal protocol check: python test_mcp_server.py"""
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys, threading, time
 
 SERVER = os.path.join('src', 'fusion360_mcp', 'server.py')
 
@@ -51,7 +51,11 @@ def call(code, _id=[10]):
                           'params': {'name': 'fusion_eval', 'arguments': {'code': code}}}),
         capture_output=True, text=True, timeout=90,
     ).stdout
-    return json.loads(out.splitlines()[0])['result']['content'][0]
+    block = json.loads(out.splitlines()[0])['result']['content'][0]
+    # Slow calls end in an elapsed-time trailer; it varies run to run, so
+    # strip it before comparing snapshots.
+    block['text'] = re.sub(r'\n\[\d+ ms\]$', '', re.sub(r', \d+ ms\]$', ']', block['text']))
+    return block
 
 # undo(): a failed call rolls itself back, and a good call is undoable once.
 if live:
@@ -123,6 +127,137 @@ if os.path.isdir(STUBS):
 else:
     stubs_ok = False
 
-print('ok — protocol fine.',
+
+# ---- Offline checks: no Fusion needed, so they run in CI too. ----
+import http.server, importlib.util
+from unittest import mock
+
+# A stand-in for the add-in's HTTP side: records what the server sent.
+seen = []
+class Stub(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # health probe
+        self._send(json.dumps({'ok': True, 'busy': True, 'running_s': 7.5, 'queued': 2}).encode())
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        seen.append(body)
+        if body['code'] == 'junk':
+            return self._send(b'{"ok": tr')  # truncated reply
+        if body['code'] == 'slow':
+            time.sleep(2)
+        self._send(json.dumps({'ok': True, 'result': body['code'], 'ms': 2500,
+                               'late': 'earlier thing'}).encode())
+    def _send(self, raw):
+        self.send_response(200); self.send_header('Content-Length', str(len(raw)))
+        self.end_headers(); self.wfile.write(raw)
+    def log_message(self, *a): pass
+class Quiet(http.server.ThreadingHTTPServer):
+    def handle_error(self, *a): pass  # the 'slow' client hangs up on purpose
+stub = Quiet(('127.0.0.1', 0), Stub)
+threading.Thread(target=stub.serve_forever, daemon=True).start()
+port = stub.server_address[1]
+env = dict(os.environ, FUSION_MCP_PORT=str(port))
+
+# The server must outlive anything a client sends: bad JSON, a non-object, a
+# call whose arguments blow up in handle(). Every one gets an error, then the
+# next request is still served. Also: UTF-8 code survives stdio on Windows.
+raw = b'\n'.join([
+    b'{not json', b'[1]',
+    json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': 'fusion_eval', 'arguments': 'oops'}}).encode(),
+    json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                'params': {'name': 'fusion_eval', 'arguments': {'code': 'a\u00e7\u00e3o', 'timeout': 5}}},
+               ensure_ascii=False).encode('utf-8'),
+    json.dumps({'jsonrpc': '2.0', 'id': 3, 'method': 'tools/list'}).encode()])
+proc = subprocess.run([sys.executable, SERVER], input=raw, capture_output=True, timeout=30, env=env)
+got = [json.loads(l) for l in proc.stdout.decode('utf-8').splitlines()]
+assert proc.returncode == 0, proc.stderr
+assert [g.get('error', {}).get('code') for g in got[:3]] == [-32700, -32700, -32603], got
+assert got[3]['result']['content'][0]['text'] == 'a\u00e7\u00e3o\n[2500 ms]', got[3]  # code intact, slow call timed
+assert got[3]['result']['content'][1]['text'].endswith('earlier thing'), got[3]  # late outcome surfaced
+assert 'timeout' in got[4]['result']['tools'][0]['inputSchema']['properties'], got[4]
+assert seen[-1] == {'code': 'a\u00e7\u00e3o', 'timeout': 5.0}, seen  # timeout reaches the add-in
+
+# A truncated body is an answer, not a crash; a stalled reply is diagnosed
+# through the health probe instead of reported as "cannot reach".
+sys.path.insert(0, os.path.dirname(SERVER))
+import server
+server.FUSION_URL = 'http://127.0.0.1:%d' % port
+server.MARGIN = 0
+assert 'cannot read' in server.call_fusion('junk')[0]['text']
+assert server._clamp(9999) == 600 and server._clamp(0) == 1 and server._clamp('x') == 60
+busy = server.call_fusion('slow', 1)[0]['text']
+assert 'main thread is busy' in busy and "Don't retry" in busy and '7.5s' in busy, busy
+# A listener that accepts but never answers (add-in starved by one long call)
+# is told apart from one that is not there at all.
+import socket
+mute = socket.socket(); mute.bind(('127.0.0.1', 0)); mute.listen(5)
+server.FUSION_URL = 'http://127.0.0.1:%d' % mute.getsockname()[1]
+assert 'not answering' in server.call_fusion('x', 1)[0]['text']
+mute.close()
+assert 'Cannot reach' in server.call_fusion('x', 1)[0]['text']  # port now closed
+
+# The add-in side, with adsk stubbed: a call that has not started when its
+# caller times out must never run; one that has started says so, and its
+# outcome rides on the next reply.
+fake = mock.MagicMock()
+fake.core.CustomEventHandler = object
+mods = {'adsk': fake, 'adsk.core': fake.core, 'adsk.fusion': fake.fusion}
+saved = {k: sys.modules.get(k) for k in mods}
+sys.modules.update(mods)
+spec = importlib.util.spec_from_file_location(
+    'addin_stub', os.path.join('src', 'fusion360_mcp', 'addin', 'Claude MCP.py'))
+addin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(addin)
+for k, v in saved.items():
+    if v is None: sys.modules.pop(k)
+    else: sys.modules[k] = v
+addin._secret = 'tok'
+ran = []
+def fake_run(code):
+    ran.append(code)
+    if code == 'slow': time.sleep(2)
+    return {'ok': True, 'result': code}
+addin._run_code = fake_run
+addin.app.fireCustomEvent = lambda *a: None  # main thread busy: nobody wakes up
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), addin._Handler)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+import urllib.error, urllib.request
+def hit(body=None, method=None):
+    if isinstance(body, dict):
+        body = json.dumps(body).encode()
+    req = urllib.request.Request('http://127.0.0.1:%d' % srv.server_address[1],
+        data=body, method=method, headers={'Authorization': 'Bearer tok'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code
+
+assert hit(b'garbage') == 400
+assert hit(method='GET')['busy'] is False
+# Main thread busy: the caller gives up after 1 s, the job is cancelled.
+gone = hit({'code': 'never', 'timeout': 1})
+assert 'never started' in gone['error'], gone
+addin._ExecHandler().notify(None)  # the main thread frees up later...
+assert ran == [], 'cancelled job ran after its caller left: %s' % ran
+# Same, when the HTTP thread was starved and never got to cancel it.
+addin._pending.put({'code': 'stale', 'state': 'queued', 'deadline': time.time() - 1})
+addin._ExecHandler().notify(None)
+assert ran == [], 'job past its deadline ran: %s' % ran
+# Main thread picks the job up, then outlasts the caller.
+addin.app.fireCustomEvent = lambda *a: threading.Thread(
+    target=addin._ExecHandler().notify, args=(None,)).start()
+mid = hit({'code': 'slow', 'timeout': 1})
+assert 'Do NOT retry' in mid['error'], mid
+health = hit(method='GET')  # answered on the HTTP thread, main thread busy
+assert health['busy'] is True and health['running_s'] > 0, health
+time.sleep(1.5)
+nxt = hit({'code': 'fast'})
+assert nxt['result'] == 'fast' and '"slow" finished' in nxt['late'], nxt
+assert 'late' not in hit({'code': 'fast'}), 'late outcome reported twice'
+assert ran == ['slow', 'fast', 'fast'], ran
+
+print('ok — protocol fine, survives bad input, timeout/cancel logic ok.',
       'Fusion connected, image + undo ok.' if live else 'Fusion not running (expected if closed).',
       'api() ok against stubs.' if stubs_ok else 'stubs absent, api() unchecked.')

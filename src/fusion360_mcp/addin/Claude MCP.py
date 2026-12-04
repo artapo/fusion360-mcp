@@ -45,6 +45,12 @@ _server = None
 _thread = None
 _custom_event = None
 _pending = queue.Queue()
+# Guards job['state'] (queued -> running -> done | cancelled), which the HTTP
+# thread and the main thread both flip: a timed-out caller cancels a queued
+# job only if the main thread has not claimed it yet.
+_lock = threading.Lock()
+_running = None  # the job on the main thread right now, for the health probe
+_late = []  # outcomes of calls that finished after their caller gave up
 
 TRACE = os.path.join(os.path.dirname(__file__), 'bridge_trace.log')
 SECRET_FILE = os.path.join(os.path.expanduser('~'), '.claude-fusion-secret')
@@ -79,20 +85,51 @@ class _ExecHandler(adsk.core.CustomEventHandler):
     """Runs on Fusion's main thread. Pops one job, executes it, unblocks HTTP."""
 
     def notify(self, args):
-        try:
-            job = _pending.get_nowait()
-        except queue.Empty:
-            return
-        try:
-            # Docs require terminating the active command before an event
-            # handler modifies the model, else Fusion can crash.
-            if ui.activeCommand != 'SelectCommand':
-                ui.commandDefinitions.itemById('SelectCommand').execute()
-            job['result'] = _run_code(job['code'])
-        except Exception:  # noqa: BLE001 - report everything back to the client
-            job['result'] = {'ok': False, 'error': traceback.format_exc()}
-        finally:
-            job['done'].set()
+        # Drain instead of popping one per event: if Fusion ever coalesces
+        # events while the main thread is busy, a job would otherwise sit
+        # until its caller times out.
+        global _running  # noqa: PLW0603
+        while True:
+            try:
+                job = _pending.get_nowait()
+            except queue.Empty:
+                return
+            with _lock:
+                # Caller timed out: never run it. The deadline is checked here
+                # too because a long API call on this thread holds the GIL and
+                # can starve the HTTP thread, so its own cancel may come late.
+                if job['state'] == 'queued' and time.time() > job['deadline']:
+                    job['state'] = 'cancelled'
+                if job['state'] != 'queued':
+                    continue
+                job['state'] = 'running'
+                job['t0'] = time.time()
+                _running = job
+            try:
+                # Docs require terminating the active command before an event
+                # handler modifies the model, else Fusion can crash.
+                if ui.activeCommand != 'SelectCommand':
+                    ui.commandDefinitions.itemById('SelectCommand').execute()
+                job['result'] = _run_code(job['code'])
+            except Exception:  # noqa: BLE001 - report everything back to the client
+                job['result'] = {'ok': False, 'error': traceback.format_exc()}
+            finally:
+                job['result']['ms'] = int((time.time() - job['t0']) * 1000)
+                with _lock:
+                    job['state'] = 'done'
+                    _running = None
+                    if job['abandoned']:
+                        _late.append(_late_note(job))
+                job['done'].set()
+
+
+def _late_note(job) -> str:
+    """One line on a call that finished after its caller stopped waiting."""
+    res = job['result']
+    body = repr(res.get('result')) if res.get('ok') else res.get('error', '')
+    code = ' '.join(job['code'].split())[:60]
+    return '"%s" %s after %d ms: %s' % (
+        code, 'finished' if res.get('ok') else 'failed', res['ms'], body[:300])
 
 
 def _snapshot() -> str:
@@ -337,10 +374,21 @@ def _mark(design) -> dict:
     The design is kept so the rollback works on the document the call
     changed, not on whichever one is active by then: against another
     document's timeline no entity matches, and every entry was deleted.
+
+    Listing every entity costs ~1 ms per entry (measured: 640 ms at 724
+    entries) and this runs before EVERY call, read-only ones too. It is only
+    needed when the marker sits mid-history; with the marker at the end new
+    features append, so the old entries are exactly [0, count) and the last
+    one is enough to check that nothing was inserted before it afterwards.
     """
     tl = design.timeline
-    return {'design': design, 'count': tl.count, 'marker': tl.markerPosition,
-            'entities': [tl.item(i).entity for i in range(tl.count)]}
+    count, marker = tl.count, tl.markerPosition
+    if marker == count:
+        return {'design': design, 'count': count, 'marker': marker,
+                'entities': None,
+                'anchor': tl.item(count - 1).entity if count else None}
+    return {'design': design, 'count': count, 'marker': marker,
+            'entities': [tl.item(i).entity for i in range(count)]}
 
 
 def _rollback_new(mark: dict) -> int:
@@ -357,6 +405,22 @@ def _rollback_new(mark: dict) -> int:
         return 0
     tl = mark['design'].timeline
     before = mark['entities']
+    if before is None:
+        # Marker was at the end: everything past the old count is new, as long
+        # as the last old entry is still where it was.
+        # ponytail: if the call edited earlier history (moved the marker back,
+        # inserted or deleted old entries) we refuse instead of guessing,
+        # because deleting by position would then hit old work.
+        n = mark['count']
+        if n and not (tl.count >= n and tl.item(n - 1).entity == mark['anchor']):
+            raise RuntimeError('cannot tell which timeline entries are new: '
+                               'the call edited earlier history')
+        removed = 0
+        for i in range(tl.count - 1, n - 1, -1):
+            if _delete_entry(tl.item(i)):
+                removed += 1
+        tl.markerPosition = min(mark['marker'], tl.count)
+        return removed
     # Never delete more than the call added: if == ever stops matching an
     # old entity, the damage stays bounded instead of emptying the timeline.
     # ponytail: count-based cap -- a call that added 2 entries and deleted 1
@@ -515,26 +579,75 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             _trace('do_POST crashed: ' + traceback.format_exc())
             raise
 
-    def _post(self):
+    def _authed(self):
         # compare_digest: constant-time, so a wrong token leaks no timing info.
         got = self.headers.get('Authorization', '')
-        if not secrets.compare_digest(got, 'Bearer ' + _secret):
-            self._reply(401, {'ok': False, 'error': 'Unauthorized'})
+        if secrets.compare_digest(got, 'Bearer ' + _secret):
+            return True
+        self._reply(401, {'ok': False, 'error': 'Unauthorized'})
+        return False
+
+    def do_GET(self):  # noqa: N802 - stdlib naming
+        """Health probe, answered here on the HTTP thread: it must work while
+        the main thread is stuck, which is exactly when the caller asks."""
+        if not self._authed():
             return
+        job = _running
+        self._reply(200, {
+            'ok': True, 'busy': job is not None,
+            'running_s': round(time.time() - job['t0'], 1) if job else None,
+            'queued': _pending.qsize(), 'late': len(_late)})
 
-        length = int(self.headers.get('Content-Length', 0))
-        code = json.loads(self.rfile.read(length) or b'{}').get('code', '')
+    def _post(self):
+        if not self._authed():
+            return
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+            body = json.loads(self.rfile.read(length) or b'{}')
+            code = body.get('code', '')
+            timeout = float(body.get('timeout', 60))
+        except (ValueError, TypeError, AttributeError):
+            self._reply(400, {'ok': False, 'error': 'Bad request body'})
+            return
+        timeout = max(1.0, min(600.0, timeout))  # same clamp as the server
 
-        job = {'code': code, 'result': None, 'done': threading.Event()}
+        job = {'code': code, 'result': None, 'done': threading.Event(),
+               'state': 'queued', 'abandoned': False,
+               'deadline': time.time() + timeout}
         _pending.put(job)
         # fireCustomEvent requires the additionalInfo payload; the 1-arg
         # form raises and kills the handler thread.
         app.fireCustomEvent(EVENT_ID, '{}')  # wake the main thread
 
-        if not job['done'].wait(timeout=60):
-            job['result'] = {'ok': False, 'error': 'timed out after 60s'}
+        if not job['done'].wait(timeout=timeout):
+            with _lock:  # decide under the lock: the main thread may be claiming it
+                if job['state'] == 'queued':
+                    job['state'] = 'cancelled'  # notify() skips it
+                elif job['state'] == 'running':
+                    job['abandoned'] = True  # its outcome goes into _late
+                run = _running
+            if job['state'] == 'cancelled':
+                busy = ('busy with another call for %.0fs' % (time.time() - run['t0'])
+                        if run else 'busy with something other than a call (a '
+                        'long compute or a modal dialog open in Fusion)')
+                job['result'] = {'ok': False, 'error': (
+                    "timed out after %gs: Fusion's main thread is %s. This "
+                    'call never started and was cancelled, so retrying is '
+                    'safe once Fusion is responsive.' % (timeout, busy))}
+            elif job['state'] == 'running':
+                job['result'] = {'ok': False, 'error': (
+                    "still running after %gs on Fusion's main thread and "
+                    'cannot be interrupted. Do NOT retry it: that would run '
+                    'it twice. Its outcome comes with the next reply.'
+                    % timeout)}
+            # else it finished in the gap: job['result'] is the real answer
 
-        self._reply(200, job['result'])
+        result = dict(job['result'])
+        with _lock:
+            if _late:
+                result['late'] = ' | '.join(_late)
+                del _late[:]
+        self._reply(200, result)
 
     def _reply(self, status, payload):
         body = json.dumps(payload).encode()
