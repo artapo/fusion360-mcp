@@ -198,18 +198,19 @@ def _snapshot() -> str:
         kinds = collections.OrderedDict()
         # ponytail: timeline.item(i) is the cost (the .entity read after it is
         # free) and it grows with the model: 0.9 ms/entry at 70 occurrences,
-        # 4.6 ms at 640. So type the newest entries (the ones undo() touches)
-        # until 300 are seen or 0.3 s pass; older ones are only counted. Exact
-        # for any timeline of 300 or fewer entries unless Fusion is slow.
-        total, seen, t0 = d.timeline.count, 0, time.perf_counter()
-        while seen < min(total, 300) and time.perf_counter() - t0 < 0.3:
-            seen += 1
-            ent = d.timeline.item(total - seen).entity
+        # 4.6 ms at 640. So type only the newest 200 entries (the ones undo()
+        # touches); older ones are only counted. A count cap, not a time
+        # budget: the same model must always print the same line, or the
+        # before/after-undo comparison flakes.
+        total = d.timeline.count
+        seen = min(total, 200)
+        for i in range(total - seen, total):
+            ent = d.timeline.item(i).entity
             name = type(ent).__name__ if ent else 'unknown'
             kinds[name] = kinds.get(name, 0) + 1
         out.append('timeline: %s%s' % (
             'newest %d of %d: ' % (seen, total) if seen < total else '',
-            ', '.join('%dx%s' % (n, k) if n > 1 else k for k, n in reversed(list(kinds.items())))))
+            ', '.join('%dx%s' % (n, k) if n > 1 else k for k, n in kinds.items())))
     return chr(10).join(out)
 
 
