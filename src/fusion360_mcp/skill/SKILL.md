@@ -454,9 +454,9 @@ including the final recompute (shared session, so noisy):
     circles   plain      deferred
     100       9.0 s      0.96 s
     300       22.0 s     3.3 s
-    384       -          0.56 s
 
-Plain costs roughly 50-90 ms per circle. A competitor measured 384 circles at 57 s vs 1.5 s on 2705.1.30. Don't
+Plain costs roughly 50-90 ms per circle. Another Fusion MCP project measured
+384 circles at 57 s vs 1.5 s on 2705.1.30. Don't
 defer when editing an existing sketch that features already use (the stub says
 the dependent features can come out wrong): roll the timeline back to just
 after the sketch instead.
@@ -490,7 +490,7 @@ d = adsk.fusion.Design.cast(
 ```
 
 **Closing: reported by others, not tested here** (it can crash the session).
-On 2705.1.30 a competitor's users saw `Document.close()` on the **active**
+On 2705.1.30 users of another Fusion MCP project saw `Document.close()` on the **active**
 document crash Fusion, and `close(False)` on a just-created active document
 return without closing while `app.documents.count` kept climbing. Activate
 another document first, and confirm by the count dropping, never by what
@@ -501,7 +501,7 @@ Command event.
 
 `app.measureManager.measureMinimumDistance(a, b)` returns a `MeasureResults`
 with `value` (cm), `positionOne`, `positionTwo` and, for angles,
-`positionThree`. A competitor's code used `pointOnEntityOne`: it does not
+`positionThree`. Another project's code used `pointOnEntityOne`: it does not
 exist (`hasattr` is `False`). Checked on 2707.1.23: body to
 `Point3D(3, 0, 0.5)` gave `value 2.5`, `positionOne (0.5, 0, 0.5)`.
 
