@@ -1,5 +1,5 @@
 """Minimal protocol check: python test_mcp_server.py"""
-import json, os, re, subprocess, sys, threading, time
+import io, json, os, re, subprocess, sys, threading, time, types
 
 SERVER = os.path.join('src', 'fusion360_mcp', 'server.py')
 
@@ -257,6 +257,39 @@ nxt = hit({'code': 'fast'})
 assert nxt['result'] == 'fast' and '"slow" finished' in nxt['late'], nxt
 assert 'late' not in hit({'code': 'fast'}), 'late outcome reported twice'
 assert ran == ['slow', 'fast', 'fast'], ran
+
+# snapshot(): the assembly section, against fake objects (no Fusion needed).
+# Caps the component list at 40 lines however many components there are.
+import collections
+class _L(list):
+    count = property(len)
+class _P:
+    def __init__(s, *a): s.x, s.y, s.z = a
+class _B:
+    minPoint, maxPoint = _P(0, 0, 0), _P(1, 2, 3)
+class _C:
+    def __init__(s, name): s.name, s.bRepBodies, s.boundingBox = name, _L([1]), _B()
+class _O:
+    isGrounded, isLightBulbOn, fullPathName = False, True, 'a+b'
+    def __init__(s, c): s.component = c
+_ns = types.SimpleNamespace
+_root = _ns(bRepBodies=_L(), meshBodies=_L(), sketches=_L(), allJoints=[1, 2],
+            allAsBuiltJoints=[], allRigidGroups=[],
+            allOccurrences=_L(_O(_C('c%d' % i)) for i in range(45) for _ in range(2)))
+_design = _ns(rootComponent=_root, designType=0, userParameters=[],
+              unitsManager=_ns(defaultLengthUnits='mm'))
+snapmod = types.ModuleType('addin_snap')
+snapmod.collections = collections
+snapmod.adsk = _ns(fusion=_ns(Design=_ns(cast=lambda x: x), DesignTypes=_ns(ParametricDesignType=1)))
+snapmod.app = _ns(activeProduct=_design, activeDocument=_ns(name='t'))
+_src = io.open(os.path.join('src', 'fusion360_mcp', 'addin', 'Claude MCP.py'), encoding='utf-8').read()
+exec(compile(_src[_src.index('def _snapshot('):_src.index('def _screenshot(')], 'addin', 'exec'),
+     snapmod.__dict__)
+_snap = snapmod._snapshot().splitlines()
+assert 'components: 90 occurrences, 45 unique, depth:2' in _snap, _snap
+assert _snap.count('  ... 5 more components') == 1, _snap
+assert len([l for l in _snap if l.startswith('  c')]) == 40, _snap
+assert 'joints: 2' in _snap and '  (none)' in _snap, _snap
 
 print('ok — protocol fine, survives bad input, timeout/cancel logic ok.',
       'Fusion connected, image + undo ok.' if live else 'Fusion not running (expected if closed).',
