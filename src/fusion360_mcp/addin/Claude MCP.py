@@ -139,7 +139,7 @@ def _snapshot() -> str:
             label, vol, x, y, z, nf, '' if vis else '  [hidden]'))
 
     if not groups:
-        out.append('  (nenhum)')
+        out.append('  (none)')
 
     # Mesh bodies are not in bRepBodies; without this an imported STL is
     # invisible here. ponytail: no grouping, add it if patterns of meshes show up.
@@ -154,16 +154,62 @@ def _snapshot() -> str:
                 round((bb.maxPoint.z - bb.minPoint.z) * 10, 3),
                 m.mesh.triangleCount, '' if m.isVisible else '  [hidden]'))
 
+    # Assemblies keep their bodies inside components, so the root-only lists
+    # above read 0 there. Measured: ~5-15 us per occurrence for these calls and
+    # one bounding box per *unique* component, so the walk is left unbounded
+    # (allOccurrences itself is O(n)); the line cap keeps the text short.
+    occs = r.allOccurrences
+    if occs.count:
+        comps = collections.OrderedDict()
+        grounded = hidden = depth = 0
+        for o in occs:
+            c = o.component
+            comps.setdefault(c.name, [c, 0])[1] += 1
+            grounded += o.isGrounded
+            hidden += not o.isLightBulbOn
+            depth = max(depth, o.fullPathName.count('+') + 1)
+        out.append('components: %d occurrences, %d unique, depth:%d%s%s' % (
+            occs.count, len(comps), depth,
+            ', grounded:%d' % grounded if grounded else '',
+            ', hidden:%d' % hidden if hidden else ''))
+        # ponytail: 40 component lines, most-instanced first (stable sort keeps
+        # first-seen order on ties); the rest is only counted.
+        ranked = sorted(comps.values(), key=lambda v: -v[1])
+        # boundingBox is loose by ~0.02 mm (preciseBoundingBox: 1-4 ms each and
+        # grows with geometry), so round to 0.1 mm; the size is approximate.
+        for c, n in ranked[:40]:
+            bb = c.boundingBox
+            out.append('  %-26s bodies:%d  %gx%gx%g mm' % (
+                c.name if n == 1 else '%s x%d' % (c.name, n), c.bRepBodies.count,
+                round((bb.maxPoint.x - bb.minPoint.x) * 10, 1),
+                round((bb.maxPoint.y - bb.minPoint.y) * 10, 1),
+                round((bb.maxPoint.z - bb.minPoint.z) * 10, 1)))
+        if len(ranked) > 40:
+            out.append('  ... %d more components' % (len(ranked) - 40))
+
+    counts = [(len(r.allJoints), 'joints'), (len(r.allAsBuiltJoints), 'as-built joints'),
+              (len(r.allRigidGroups), 'rigid groups')]
+    if any(n for n, _ in counts):
+        out.append(', '.join('%s: %d' % (k, n) for n, k in counts if n))
+
     # What the timeline holds, by type. These are the entries undo() removes,
     # so seeing them saves a reconnaissance call before rolling anything back.
     if parametric and d.timeline.count:
         kinds = collections.OrderedDict()
-        for i in range(d.timeline.count):
-            ent = d.timeline.item(i).entity
+        # ponytail: timeline.item(i) is the cost (the .entity read after it is
+        # free) and it grows with the model: 0.9 ms/entry at 70 occurrences,
+        # 4.6 ms at 640. So type the newest entries (the ones undo() touches)
+        # until 300 are seen or 0.3 s pass; older ones are only counted. Exact
+        # for any timeline of 300 or fewer entries unless Fusion is slow.
+        total, seen, t0 = d.timeline.count, 0, time.perf_counter()
+        while seen < min(total, 300) and time.perf_counter() - t0 < 0.3:
+            seen += 1
+            ent = d.timeline.item(total - seen).entity
             name = type(ent).__name__ if ent else 'unknown'
             kinds[name] = kinds.get(name, 0) + 1
-        out.append('timeline: ' + ', '.join(
-            '%dx%s' % (n, k) if n > 1 else k for k, n in kinds.items()))
+        out.append('timeline: %s%s' % (
+            'newest %d of %d: ' % (seen, total) if seen < total else '',
+            ', '.join('%dx%s' % (n, k) if n > 1 else k for k, n in reversed(list(kinds.items())))))
     return chr(10).join(out)
 
 
