@@ -726,7 +726,8 @@ result = tab          # not print(...) inside the loop
 ## Before modifying
 
 The bridge has `undo()`: it reverts the last call that touched the model,
-deleting the timeline entries it created. One level only. A call that raises
+deleting exactly the timeline entries it created, even if other work came
+after it. One level only, per Claude Code session. A call that raises
 is rolled back automatically, so `undo()` is for taking back work that
 succeeded but came out wrong.
 
@@ -755,7 +756,7 @@ import sys
 mod = sys.modules[next(n for n, m in sys.modules.items()
                        if getattr(m, '__file__', None) and 'Claude MCP' in str(m.__file__))]
 mod._rollback_to(4)      # keeps the first 4 timeline entries
-mod._checkpoint = None
+mod._checkpoints.clear()   # every session's undo() pointed at what just went
 ```
 
 Moving `markerPosition` alone **does not** undo anything: it suppresses the

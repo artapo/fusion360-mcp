@@ -16,6 +16,10 @@ import urllib.request
 
 # ponytail: env override exists so tests can aim at a second bridge
 FUSION_URL = 'http://127.0.0.1:' + os.environ.get('FUSION_MCP_PORT', '8766')
+# Which session a call comes from, so undo() takes back this session's last
+# call and never another's. The parent is the Claude Code session (or the
+# uvx that launched us for it), stable for the life of the session.
+CLIENT = str(os.getppid())
 SECRET_FILE = os.path.join(os.path.expanduser('~'), '.claude-fusion-secret')
 MARGIN = 10  # seconds the add-in gets to answer past its own timeout
 
@@ -54,7 +58,8 @@ TOOL = {
         "is far cheaper than a failed call. Example: result = api(root.features"
         ".revolveFeatures) -> createInput(profile, axis, operation)\n"
         "- undo() -> reverts the last call that changed the model, deleting the "
-        "timeline entries it added. One level deep. A call that raises is rolled "
+        "timeline entries it added. One level deep, per session: other sessions' "
+        "work is never touched. A call that raises is rolled "
         "back automatically, so undo() is for taking back work that succeeded.\n"
         "  Assign any of them to `result`: result = snapshot()"
     ),
@@ -96,7 +101,8 @@ def _health_note(exc) -> str:
             return (
                 'Fusion 360 is not answering: its main thread is inside one '
                 'long API call (a compute or export) that also blocks the '
-                "add-in. Don't retry; wait, then check again.")
+                "add-in. Don't retry. If it is this call, its outcome comes "
+                'with the next reply once Fusion is free.')
         return (
             f'Cannot reach Fusion 360 ({exc}). Is Fusion open with the '
             '"Claude MCP" add-in running? (Utilities > ADD-INS > Add-Ins)')
@@ -113,7 +119,7 @@ def call_fusion(code: str, timeout=60) -> list:
     timeout = _clamp(timeout)
     req = urllib.request.Request(
         FUSION_URL,
-        data=json.dumps({'code': code, 'timeout': timeout}).encode(),
+        data=json.dumps({'code': code, 'timeout': timeout, 'client': CLIENT}).encode(),
         headers={
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + _secret(),

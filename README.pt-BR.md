@@ -148,7 +148,7 @@ auxiliares:
 |---|---|
 | `snapshot()` | Estado do modelo em texto compacto. Corpos idênticos são reduzidos a uma linha só, de modo que um padrão de 50 instâncias custa o mesmo que um corpo. |
 | `screenshot(w, h, view)` | Renderiza o viewport e devolve a imagem na própria resposta. Custa caro (~10k tokens); prefira `snapshot()` quando o que importa são os números. |
-| `undo()` | Desfaz a última chamada que alterou o modelo. Um nível só. Uma chamada que levanta exceção é revertida automaticamente. |
+| `undo()` | Desfaz a última chamada que alterou o modelo. Um nível só, por sessão. Uma chamada que levanta exceção é revertida automaticamente. |
 | `api(obj, grep)` | Lista os métodos, as assinaturas e as propriedades de um objeto, com filtro opcional. Sai mais barato do que chutar uma assinatura e ler o erro. |
 
 ## A skill

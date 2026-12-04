@@ -140,7 +140,7 @@ helpers:
 |---|---|
 | `snapshot()` | Model state as compact text. Identical bodies collapse into one line, so a 50-instance pattern costs the same as one body. |
 | `screenshot(w, h, view)` | Renders the viewport and returns the image inline. Expensive (~10k tokens) — prefer `snapshot()` when numbers are what matter. |
-| `undo()` | Reverts the last call that changed the model. One level. A call that raises is rolled back automatically. |
+| `undo()` | Reverts the last call that changed the model. One level, per session. A call that raises is rolled back automatically. |
 | `api(obj, grep)` | Lists an object's methods, signatures and properties, optionally filtered. Cheaper than guessing a signature and reading the error. |
 
 ## The skill

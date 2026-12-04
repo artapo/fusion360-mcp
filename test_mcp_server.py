@@ -178,7 +178,10 @@ assert [g.get('error', {}).get('code') for g in got[:3]] == [-32700, -32600, -32
 assert got[3]['result']['content'][0]['text'] == 'a\u00e7\u00e3o\n[2500 ms]', got[3]  # code intact, slow call timed
 assert got[3]['result']['content'][1]['text'].endswith('earlier thing'), got[3]  # late outcome surfaced
 assert 'timeout' in got[4]['result']['tools'][0]['inputSchema']['properties'], got[4]
-assert seen[-1] == {'code': 'a\u00e7\u00e3o', 'timeout': 5.0}, seen  # timeout reaches the add-in
+# timeout reaches the add-in, and so does who is asking (for undo()): the
+# server's parent process, which here is this test.
+assert seen[-1] == {'code': 'a\u00e7\u00e3o', 'timeout': 5.0,
+                    'client': str(os.getpid())}, seen
 
 # A truncated body is an answer, not a crash; a stalled reply is diagnosed
 # through the health probe instead of reported as "cannot reach".
@@ -261,44 +264,78 @@ nxt = hit({'code': 'fast'})
 assert nxt['result'] == 'fast' and '"slow" finished' in nxt['late'], nxt
 assert 'late' not in hit({'code': 'fast'}), 'late outcome reported twice'
 assert ran == ['slow', 'fast', 'fast'], ran
+# A long Fusion API call holds the GIL, so the HTTP thread is frozen for the
+# whole job. Modelled by running the job inside fireCustomEvent, on the HTTP
+# thread. Woken past the server's own wait, the caller is gone: the outcome
+# must ride on the next reply instead of going to a dead socket.
+addin.MARGIN = 1
+addin.app.fireCustomEvent = lambda *a: addin._ExecHandler().notify(None)
+hit({'code': 'slow', 'timeout': 1})  # 2 s job: woken at 2 s > 1 + MARGIN - 1
+nxt = hit({'code': 'fast'})
+assert '"slow" finished' in nxt.get('late', ''), nxt
+addin.MARGIN = 10
 
-# Rollback with the cheap checkpoint (marker at the end: only an anchor kept)
-# must delete what the call added and never an entry that was there before.
+# Rollback and undo() work from a checkpoint of only the newest timeline
+# entries (TAIL, or from the marker on). They must delete what a call added,
+# wherever it landed in that window, and never an entry that was there before.
+class _Ent:
+    isValid = True
+    def __init__(s, name): s.name = name
+    def __repr__(s): return s.name
 class _Row:
     isDeletable = True
-    def __init__(s, tl, ent): s.tl, s.entity = tl, ent
-    def deleteObject(s): s.tl.rows.remove(s)
+    def __init__(s, tl, ent):
+        s.tl, s.entity = tl, ent
+        if ent is not None: ent.timelineObject = s
+    def deleteObject(s):
+        s.tl.rows.remove(s)
+        if s.entity is not None: s.entity.isValid = False
 class _TL:
     def __init__(s, ents): s.rows = [_Row(s, e) for e in ents]; s.markerPosition = len(ents)
     count = property(lambda s: len(s.rows))
     def item(s, i): return s.rows[i]
+    def add(s, at=None):
+        e = _Ent('new%d' % len(s.rows))
+        s.rows.insert(len(s.rows) if at is None else at, _Row(s, e)); return e
     def ents(s): return [r.entity for r in s.rows]
-def _design(*ents):
-    return types.SimpleNamespace(timeline=_TL(list(ents)), isValid=True)
-a, b, c, x, y = 'abcxy'
-d = _design(a, b, c); m = addin._mark(d)
-assert m['entities'] is None  # cheap mode
-d.timeline.rows.append(_Row(d.timeline, x)); d.timeline.rows.append(_Row(d.timeline, y))
-assert addin._rollback_new(m) == 2 and d.timeline.ents() == [a, b, c]
-# Ends in a group (entity None): None == None proves nothing, so no cheap mode.
-assert addin._mark(_design(a, None, None))['entities'] is not None
-# The call moved the marker back and inserted x, then appended y: y goes, x
-# can't be told apart and stays, with an error saying so; a, b, c survive.
-d = _design(a, b, c); m = addin._mark(d)
-d.timeline.rows.insert(1, _Row(d.timeline, x)); d.timeline.rows.append(_Row(d.timeline, y))
+def _design(ents):
+    return types.SimpleNamespace(timeline=_TL(ents), isValid=True,
+                                 parentDocument=types.SimpleNamespace(name='doc'))
+def _fresh(n=40):
+    d = _design([_Ent('e%d' % i) for i in range(n)]); return d, d.timeline.ents()
+# Appended at the end: both go, and only the window was read.
+d, old = _fresh(); m = addin._mark(d)
+assert len(m['window']) == addin.TAIL and m['start'] == 40 - addin.TAIL
+d.timeline.add(); d.timeline.add()
+assert addin._rollback_new(m) == 2 and d.timeline.ents() == old
+# The call moved the marker back inside the window and inserted there.
+d, old = _fresh(); m = addin._mark(d)
+d.timeline.add(at=35); d.timeline.add()  # 35 > 40 - TAIL
+assert addin._rollback_new(m) == 2 and d.timeline.ents() == old, d.timeline.ents()
+# Inserted deeper than the window: the edge moved, so nothing is deleted.
+d, old = _fresh(); m = addin._mark(d)
+x = d.timeline.add(at=3)
 try:
-    addin._rollback_new(m); raise AssertionError('shifted anchor not reported')
+    addin._rollback_new(m); raise AssertionError('deep insert not reported')
 except RuntimeError as e:
-    assert '1 entry inserted earlier' in str(e), e
-assert d.timeline.ents() == [a, x, b, c], d.timeline.ents()
-# The anchor itself is gone: refuse, delete nothing.
-d = _design(a, b, c); m = addin._mark(d)
-d.timeline.rows.pop(); d.timeline.rows.append(_Row(d.timeline, y))
-try:
-    addin._rollback_new(m); raise AssertionError('missing anchor not reported')
-except RuntimeError:
-    pass
-assert d.timeline.ents() == [a, b, y], d.timeline.ents()
+    assert 'could not be told apart' in str(e), e
+assert d.timeline.ents() == old[:3] + [x] + old[3:]
+# Entity-less rows (groups) can't be the edge: None == None proves nothing.
+edge = 40 - addin.TAIL - 1
+ents = [_Ent('e%d' % i) for i in range(40)]; ents[edge] = None
+assert addin._mark(_design(ents))['start'] == edge
+# undo() is per client and deletes what that call created, even after
+# another client added work on top of it.
+d, old = _fresh(); addin._client = 'A'; m = addin._mark(d)
+d.timeline.add(); addin._checkpoints['A'] = addin._added(m)
+addin._client = 'B'; m = addin._mark(d); b1 = d.timeline.add()
+addin._checkpoints['B'] = addin._added(m)
+addin._client = 'A'
+assert '1 timeline entry removed' in addin._undo()
+assert d.timeline.ents() == old + [b1], d.timeline.ents()
+assert 'nothing to undo' in addin._undo()
+addin._client = 'B'
+assert '1 timeline entry removed' in addin._undo() and d.timeline.ents() == old
 
 # snapshot(): the assembly section, against fake objects (no Fusion needed).
 # Caps the component list at 40 lines however many components there are.
