@@ -142,6 +142,9 @@ class Stub(http.server.BaseHTTPRequestHandler):
         seen.append(body)
         if body['code'] == 'junk':
             return self._send(b'{"ok": tr')  # truncated reply
+        if body['code'] == 'cut':  # promises more bytes than it sends
+            self.send_response(200); self.send_header('Content-Length', '100')
+            self.end_headers(); return self.wfile.write(b'{"ok": tr')
         if body['code'] == 'slow':
             time.sleep(2)
         self._send(json.dumps({'ok': True, 'result': body['code'], 'ms': 2500,
@@ -171,7 +174,7 @@ raw = b'\n'.join([
 proc = subprocess.run([sys.executable, SERVER], input=raw, capture_output=True, timeout=30, env=env)
 got = [json.loads(l) for l in proc.stdout.decode('utf-8').splitlines()]
 assert proc.returncode == 0, proc.stderr
-assert [g.get('error', {}).get('code') for g in got[:3]] == [-32700, -32700, -32603], got
+assert [g.get('error', {}).get('code') for g in got[:3]] == [-32700, -32600, -32603], got
 assert got[3]['result']['content'][0]['text'] == 'a\u00e7\u00e3o\n[2500 ms]', got[3]  # code intact, slow call timed
 assert got[3]['result']['content'][1]['text'].endswith('earlier thing'), got[3]  # late outcome surfaced
 assert 'timeout' in got[4]['result']['tools'][0]['inputSchema']['properties'], got[4]
@@ -184,6 +187,7 @@ import server
 server.FUSION_URL = 'http://127.0.0.1:%d' % port
 server.MARGIN = 0
 assert 'cannot read' in server.call_fusion('junk')[0]['text']
+assert 'cannot read' in server.call_fusion('cut')[0]['text']  # IncompleteRead, not 'busy'
 assert server._clamp(9999) == 600 and server._clamp(0) == 1 and server._clamp('x') == 60
 busy = server.call_fusion('slow', 1)[0]['text']
 assert 'main thread is busy' in busy and "Don't retry" in busy and '7.5s' in busy, busy
@@ -242,7 +246,7 @@ assert 'never started' in gone['error'], gone
 addin._ExecHandler().notify(None)  # the main thread frees up later...
 assert ran == [], 'cancelled job ran after its caller left: %s' % ran
 # Same, when the HTTP thread was starved and never got to cancel it.
-addin._pending.put({'code': 'stale', 'state': 'queued', 'deadline': time.time() - 1})
+addin._pending.put({'code': 'stale', 'state': 'queued', 'deadline': time.monotonic() - 1})
 addin._ExecHandler().notify(None)
 assert ran == [], 'job past its deadline ran: %s' % ran
 # Main thread picks the job up, then outlasts the caller.
@@ -257,6 +261,44 @@ nxt = hit({'code': 'fast'})
 assert nxt['result'] == 'fast' and '"slow" finished' in nxt['late'], nxt
 assert 'late' not in hit({'code': 'fast'}), 'late outcome reported twice'
 assert ran == ['slow', 'fast', 'fast'], ran
+
+# Rollback with the cheap checkpoint (marker at the end: only an anchor kept)
+# must delete what the call added and never an entry that was there before.
+class _Row:
+    isDeletable = True
+    def __init__(s, tl, ent): s.tl, s.entity = tl, ent
+    def deleteObject(s): s.tl.rows.remove(s)
+class _TL:
+    def __init__(s, ents): s.rows = [_Row(s, e) for e in ents]; s.markerPosition = len(ents)
+    count = property(lambda s: len(s.rows))
+    def item(s, i): return s.rows[i]
+    def ents(s): return [r.entity for r in s.rows]
+def _design(*ents):
+    return types.SimpleNamespace(timeline=_TL(list(ents)), isValid=True)
+a, b, c, x, y = 'abcxy'
+d = _design(a, b, c); m = addin._mark(d)
+assert m['entities'] is None  # cheap mode
+d.timeline.rows.append(_Row(d.timeline, x)); d.timeline.rows.append(_Row(d.timeline, y))
+assert addin._rollback_new(m) == 2 and d.timeline.ents() == [a, b, c]
+# Ends in a group (entity None): None == None proves nothing, so no cheap mode.
+assert addin._mark(_design(a, None, None))['entities'] is not None
+# The call moved the marker back and inserted x, then appended y: y goes, x
+# can't be told apart and stays, with an error saying so; a, b, c survive.
+d = _design(a, b, c); m = addin._mark(d)
+d.timeline.rows.insert(1, _Row(d.timeline, x)); d.timeline.rows.append(_Row(d.timeline, y))
+try:
+    addin._rollback_new(m); raise AssertionError('shifted anchor not reported')
+except RuntimeError as e:
+    assert '1 entry inserted earlier' in str(e), e
+assert d.timeline.ents() == [a, x, b, c], d.timeline.ents()
+# The anchor itself is gone: refuse, delete nothing.
+d = _design(a, b, c); m = addin._mark(d)
+d.timeline.rows.pop(); d.timeline.rows.append(_Row(d.timeline, y))
+try:
+    addin._rollback_new(m); raise AssertionError('missing anchor not reported')
+except RuntimeError:
+    pass
+assert d.timeline.ents() == [a, b, y], d.timeline.ents()
 
 # snapshot(): the assembly section, against fake objects (no Fusion needed).
 # Caps the component list at 40 lines however many components there are.

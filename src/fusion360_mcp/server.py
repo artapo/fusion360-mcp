@@ -130,10 +130,12 @@ def call_fusion(code: str, timeout=60) -> list:
                 'file was deleted or changed.'
             )
         return _text(f'Fusion returned HTTP {exc.code}: {exc.reason}')
+    # IncompleteRead is an HTTPException, but it means the reply arrived cut
+    # short, not that Fusion is busy: the call ran, so it must not say "busy".
+    except (http.client.IncompleteRead, ValueError) as exc:  # truncated/non-JSON
+        return _text(f'Fusion sent a reply this server cannot read ({exc}).')
     except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
         return _text(_health_note(exc))
-    except ValueError as exc:  # truncated or non-JSON body
-        return _text(f'Fusion sent a reply this server cannot read ({exc}).')
     blocks = _render(payload)
     # A call that outlived its caller reports here, on the next reply.
     if payload.get('late'):
@@ -204,11 +206,13 @@ def main():
         # the server as disconnected and every later call would fail.
         try:
             req = json.loads(line)
-            if not isinstance(req, dict):
-                raise ValueError('not an object')
         except ValueError:
             _send({'jsonrpc': '2.0', 'id': None,
                    'error': {'code': -32700, 'message': 'Parse error'}})
+            continue
+        if not isinstance(req, dict):  # valid JSON, but not a request
+            _send({'jsonrpc': '2.0', 'id': None,
+                   'error': {'code': -32600, 'message': 'Invalid Request'}})
             continue
         try:
             result = handle(req)

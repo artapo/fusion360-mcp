@@ -50,6 +50,7 @@ _pending = queue.Queue()
 # job only if the main thread has not claimed it yet.
 _lock = threading.Lock()
 _running = None  # the job on the main thread right now, for the health probe
+_draining = False  # notify() is on the stack (adsk.doEvents() can re-enter it)
 _late = []  # outcomes of calls that finished after their caller gave up
 
 TRACE = os.path.join(os.path.dirname(__file__), 'bridge_trace.log')
@@ -88,6 +89,19 @@ class _ExecHandler(adsk.core.CustomEventHandler):
         # Drain instead of popping one per event: if Fusion ever coalesces
         # events while the main thread is busy, a job would otherwise sit
         # until its caller times out.
+        global _running, _draining  # noqa: PLW0603
+        # adsk.doEvents() inside a call can deliver our own event again. A
+        # nested drain would run other jobs mid-call and clear _running while
+        # the outer one still runs; the outer loop picks them up afterwards.
+        if _draining:
+            return
+        _draining = True
+        try:
+            self._drain()
+        finally:
+            _draining = False
+
+    def _drain(self):
         global _running  # noqa: PLW0603
         while True:
             try:
@@ -98,12 +112,12 @@ class _ExecHandler(adsk.core.CustomEventHandler):
                 # Caller timed out: never run it. The deadline is checked here
                 # too because a long API call on this thread holds the GIL and
                 # can starve the HTTP thread, so its own cancel may come late.
-                if job['state'] == 'queued' and time.time() > job['deadline']:
+                if job['state'] == 'queued' and time.monotonic() > job['deadline']:
                     job['state'] = 'cancelled'
                 if job['state'] != 'queued':
                     continue
                 job['state'] = 'running'
-                job['t0'] = time.time()
+                job['t0'] = time.monotonic()
                 _running = job
             try:
                 # Docs require terminating the active command before an event
@@ -114,12 +128,17 @@ class _ExecHandler(adsk.core.CustomEventHandler):
             except Exception:  # noqa: BLE001 - report everything back to the client
                 job['result'] = {'ok': False, 'error': traceback.format_exc()}
             finally:
-                job['result']['ms'] = int((time.time() - job['t0']) * 1000)
+                if job['result'] is None:  # a BaseException escaped the try
+                    job['result'] = {'ok': False, 'error': 'call was interrupted'}
+                job['result']['ms'] = int((time.monotonic() - job['t0']) * 1000)
                 with _lock:
                     job['state'] = 'done'
                     _running = None
                     if job['abandoned']:
-                        _late.append(_late_note(job))
+                        try:
+                            _late.append(_late_note(job))
+                        except Exception:  # noqa: BLE001 - never skip done.set()
+                            _trace('late note failed: ' + traceback.format_exc())
                 job['done'].set()
 
 
@@ -431,9 +450,14 @@ def _mark(design) -> dict:
     tl = design.timeline
     count, marker = tl.count, tl.markerPosition
     if marker == count:
-        return {'design': design, 'count': count, 'marker': marker,
-                'entities': None,
-                'anchor': tl.item(count - 1).entity if count else None}
+        anchor = tl.item(count - 1).entity if count else None
+        # A group row, or a feature with no public API, has entity None, and
+        # None == None would match any other such row: no anchor then.
+        # ponytail: falls back to the full list; a history ending in a group
+        # pays the old per-entry cost.
+        if not count or anchor is not None:
+            return {'design': design, 'count': count, 'marker': marker,
+                    'entities': None, 'anchor': anchor}
     return {'design': design, 'count': count, 'marker': marker,
             'entities': [tl.item(i).entity for i in range(count)]}
 
@@ -453,20 +477,30 @@ def _rollback_new(mark: dict) -> int:
     tl = mark['design'].timeline
     before = mark['entities']
     if before is None:
-        # Marker was at the end: everything past the old count is new, as long
-        # as the last old entry is still where it was.
-        # ponytail: if the call edited earlier history (moved the marker back,
-        # inserted or deleted old entries) we refuse instead of guessing,
-        # because deleting by position would then hit old work.
+        # Marker was at the end, so the old entries were [0, n) and the anchor
+        # was the last of them. Whatever sits after the anchor now is new.
+        # If the call moved the marker back and inserted features, the anchor
+        # shifted right: find it, delete what follows, and refuse to guess at
+        # the ones inserted before it.
+        # ponytail: assumes the call did not reorder old entries past the
+        # anchor (no API call that does that has shown up in practice).
         n = mark['count']
-        if n and not (tl.count >= n and tl.item(n - 1).entity == mark['anchor']):
-            raise RuntimeError('cannot tell which timeline entries are new: '
-                               'the call edited earlier history')
+        end = n - 1  # anchor's index now; -1 for an empty starting timeline
+        if n and not (tl.count >= n and tl.item(end).entity == mark['anchor']):
+            end = next((i for i in range(tl.count - 1, -1, -1)
+                        if tl.item(i).entity == mark['anchor']), None)
+            if end is None:
+                raise RuntimeError('cannot tell which timeline entries are new: '
+                                   'the call deleted or replaced the last old entry')
         removed = 0
-        for i in range(tl.count - 1, n - 1, -1):
+        for i in range(tl.count - 1, end, -1):
             if _delete_entry(tl.item(i)):
                 removed += 1
         tl.markerPosition = min(mark['marker'], tl.count)
+        if tl.count > n:
+            raise RuntimeError('%d entr%s inserted earlier in the history could '
+                               'not be identified and were left in place'
+                               % (tl.count - n, 'y' if tl.count - n == 1 else 'ies'))
         return removed
     # Never delete more than the call added: if == ever stops matching an
     # old entity, the damage stays bounded instead of emptying the timeline.
@@ -642,7 +676,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         job = _running
         self._reply(200, {
             'ok': True, 'busy': job is not None,
-            'running_s': round(time.time() - job['t0'], 1) if job else None,
+            'running_s': round(time.monotonic() - job['t0'], 1) if job else None,
             'queued': _pending.qsize(), 'late': len(_late)})
 
     def _post(self):
@@ -653,6 +687,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b'{}')
             code = body.get('code', '')
             timeout = float(body.get('timeout', 60))
+            if not isinstance(code, str):
+                raise TypeError('code must be a string')
         except (ValueError, TypeError, AttributeError):
             self._reply(400, {'ok': False, 'error': 'Bad request body'})
             return
@@ -660,37 +696,39 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
         job = {'code': code, 'result': None, 'done': threading.Event(),
                'state': 'queued', 'abandoned': False,
-               'deadline': time.time() + timeout}
+               'deadline': time.monotonic() + timeout}
         _pending.put(job)
         # fireCustomEvent requires the additionalInfo payload; the 1-arg
         # form raises and kills the handler thread.
         app.fireCustomEvent(EVENT_ID, '{}')  # wake the main thread
 
-        if not job['done'].wait(timeout=timeout):
-            with _lock:  # decide under the lock: the main thread may be claiming it
-                if job['state'] == 'queued':
-                    job['state'] = 'cancelled'  # notify() skips it
-                elif job['state'] == 'running':
-                    job['abandoned'] = True  # its outcome goes into _late
+        job['done'].wait(timeout=timeout)
+        # Decide and build the reply under the lock, and never write
+        # job['result'] from this thread: the main thread may finish the job
+        # in any gap. Draining _late in the same section also keeps this
+        # job's own late note out of the reply that says it is still running.
+        with _lock:
+            state = job['state']
+            # 'cancelled' already: the main thread saw the deadline pass first.
+            if state in ('queued', 'cancelled'):
+                job['state'] = 'cancelled'  # notify() skips it
                 run = _running
-            if job['state'] == 'cancelled':
-                busy = ('busy with another call for %.0fs' % (time.time() - run['t0'])
+                busy = ('busy with another call for %.0fs' % (time.monotonic() - run['t0'])
                         if run else 'busy with something other than a call (a '
                         'long compute or a modal dialog open in Fusion)')
-                job['result'] = {'ok': False, 'error': (
+                result = {'ok': False, 'error': (
                     "timed out after %gs: Fusion's main thread is %s. This "
                     'call never started and was cancelled, so retrying is '
                     'safe once Fusion is responsive.' % (timeout, busy))}
-            elif job['state'] == 'running':
-                job['result'] = {'ok': False, 'error': (
+            elif state == 'running':
+                job['abandoned'] = True  # its outcome goes into _late
+                result = {'ok': False, 'error': (
                     "still running after %gs on Fusion's main thread and "
                     'cannot be interrupted. Do NOT retry it: that would run '
                     'it twice. Its outcome comes with the next reply.'
                     % timeout)}
-            # else it finished in the gap: job['result'] is the real answer
-
-        result = dict(job['result'])
-        with _lock:
+            else:  # done, possibly in the gap after wait() gave up
+                result = dict(job['result'])
             if _late:
                 result['late'] = ' | '.join(_late)
                 del _late[:]
